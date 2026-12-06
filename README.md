@@ -13,6 +13,7 @@ Each agent gets a card with:
 - the line the agent is currently writing
 - turns, tool count, output tokens, context size (with a small sparkline) and cost where the engine reports it
 - its final result, as Markdown, with a Copy button
+- a **Stop** button while it runs: a background agent is stopped at once; a workflow agent ends at its next tool call or model request
 
 Workflow agents are grouped under the workflow's name with a per-agent progress bar. Agents spawned by other agents nest inside their parent's card. Filter by All / Working / Failed, and clear finished cards in one click. The status line shows how many agents are working.
 

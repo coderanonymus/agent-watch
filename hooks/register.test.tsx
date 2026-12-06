@@ -71,3 +71,29 @@ test('the pane follows subagents and a workflow run', async ($, on) => {
   expect(await ui.find({ type: 'Text', text: /^Hunt auth bug$/ })).toBeUndefined()
   await ui.unmount()
 })
+
+test('Stop ends a running agent: its task is stopped and its next calls are refused', async ($, on) => {
+  const stopped: string[] = []
+  on('agent.spawn', () => ({ model: 'm', agentId: 'b1' }))
+  on('agent.list', () => ({ value: [] }))
+  on('ui.status', () => ({ value: undefined }))
+  on('tool.call', (_, e) => {
+    if (e.tool === 'TaskStop') stopped.push(String((e as { task_id?: string }).task_id))
+    return { result: {} }
+  })
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+
+  await $.agent.spawn({ ...spawnBase, tool_use_id: 't9', prompt: 'long job', description: 'Long job', subagentType: 'general-purpose' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'stop-b1' })
+  expect(stopped).toEqual(['b1'])
+  expect((await ui.find({ type: 'Text', text: /Stopping/ }))).toBeDefined()
+
+  const ran = await $.tool.call({ tool: 'Bash', command: 'echo next', agentId: 'b1' })
+  expect(ran.deny).toBe('Stopped from the agent-watch pane.')
+
+  await $.turn.complete({ answer: '', durationMs: 10, isAborted: true, turnId: 't', agentId: 'b1', reason: 'aborted' })
+  expect(await ui.find({ type: 'Button', text: /Stop/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /^■$/ }))?.text).toBe('■')
+  await ui.unmount()
+})

@@ -20,7 +20,9 @@ export type AgentRow = {
   model?: string
   run?: string
   runIdx?: number
-  status: 'running' | 'done' | 'error'
+  status: 'running' | 'done' | 'error' | 'stopped'
+  // Stop was pressed and the agent has not ended yet.
+  stopReq?: boolean
   activity: Activity
   activityAt: number
   turns: number

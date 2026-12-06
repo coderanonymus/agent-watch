@@ -5,7 +5,7 @@ import type { Activity, AgentRow, Filter, RunInfo, Step } from '../types'
 
 const PANE = 'agent-watch'
 // Bump a shape tag when its fields change: it declines what an earlier version stored.
-const agents = atom({ plugin: 'agent-watch', key: 'agents' } as const, [], { shape: 'agents-3' })
+const agents = atom({ plugin: 'agent-watch', key: 'agents' } as const, [], { shape: 'agents-4' })
 const runs = atom({ plugin: 'agent-watch', key: 'runs' } as const, {}, { shape: 'runs-1' })
 const open = atom({ plugin: 'agent-watch', key: 'open' } as const, [], { shape: 'open-1' })
 const filter = atom({ plugin: 'agent-watch', key: 'filter' } as const, 'all', { shape: 'filter-1' })
@@ -91,6 +91,18 @@ async function poll($: EngineInterface) {
   await update($, tick, t => t + 1)
 }
 
+// Agents the person stopped from the pane: their next tool calls and model requests end them.
+const stopping = new Set<string>()
+const STOPPED = 'Stopped from the agent-watch pane.'
+
+async function stopAgent($: EngineInterface, id: string) {
+  stopping.add(id)
+  await patch($, id, a => ({ ...a, stopReq: true }))
+  // A background agent is a task the engine can kill at once, its running tool included.
+  // Others (workflow agents) end at their next tool call or model request, through the hooks below.
+  await $.tool.call({ tool: 'TaskStop', task_id: id }).catch(() => undefined)
+}
+
 // Workflow tool calls by id, so a run's agents can show the workflow's name.
 const pendingRuns = new Map<string, RunInfo>()
 let lastRun: RunInfo | undefined
@@ -147,6 +159,7 @@ export const register: Register = on => {
       }
       return next(e)
     }
+    if (stopping.has(id)) return { deny: STOPPED }
     const step: Step = { id: e.tool_use_id, tool: e.tool, arg: argOf(e as unknown as Record<string, unknown>), status: 'run', at: Date.now() }
     await patch($, id, a => ({ ...a, tools: a.tools + 1, activity: 'tool', activityAt: Date.now(), steps: [...a.steps, step].slice(-60) }))
     const ran = await next(e)
@@ -165,6 +178,7 @@ export const register: Register = on => {
   on('turn.step', async function* ($, e, next) {
     const id = e.agentId
     if (!id) return yield* next(e)
+    if (stopping.has(id)) return { turnId: e.turnId, index: e.index, answer: STOPPED, toolUses: [], stopReason: 'end_turn' as const, usage: null }
     void patch($, id, a => ({ ...a, model: e.model, turns: a.turns + 1, activity: 'waiting', activityAt: Date.now() }))
     const it = next(e)
     let buf = ''
@@ -199,9 +213,11 @@ export const register: Register = on => {
     const ran = await next(e)
     const id = e.agentId
     if (id) {
+      const wasStopped = stopping.delete(id)
       await patch($, id, a => ({
         ...a,
-        status: e.reason === 'answer' ? 'done' : 'error',
+        status: wasStopped || a.stopReq ? 'stopped' : e.reason === 'answer' ? 'done' : 'error',
+        stopReq: false,
         answer: e.answer.trim().slice(0, 6000) || (e.reason === 'answer' ? '' : `Stopped: ${e.reason}`),
         ms: Date.now() - a.startedAt,
         steps: a.steps.map(s => (s.status === 'run' ? { ...s, status: 'ok' } : s)),
@@ -220,8 +236,8 @@ export const register: Register = on => {
     const now = Date.now()
     const isDesktop = e.surface === 'desktop'
 
-    const tone = { running: 'warning', done: 'success', error: 'error' } as const
-    const dot = { running: frame, done: '✓', error: '✗' } as const
+    const tone = { running: 'warning', done: 'success', error: 'error', stopped: 'inactive' } as const
+    const dot = { running: frame, done: '✓', error: '✗', stopped: '■' } as const
     const toggle = (id: string) => () => update($, open, ids => (ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id]))
     const setView = (f: Filter) => () => update($, filter, () => f)
     const clearDone = () => update($, agents, xs => xs.filter(a => a.status === 'running'))
@@ -234,6 +250,7 @@ export const register: Register = on => {
     const shown = view === 'running' ? running : view === 'failed' ? failed : all
 
     const activityText = (a: AgentRow) => {
+      if (a.stopReq) return 'Stopping…'
       const t = dur(now - a.activityAt)
       const cur = [...a.steps].reverse().find(s => s.status === 'run')
       switch (a.activity) {
@@ -310,6 +327,9 @@ export const register: Register = on => {
           <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={2}>
             <Box flexShrink={1}><Text size="footnote" dimColor wrap="truncate-end">{meta(a)}</Text></Box>
             <Box flexDirection="row" gap={2}>
+              {isLive && (
+                <Button key={`stop-${a.id}`} plain dimColor={a.stopReq} label={a.stopReq ? 'Stopping…' : '■ Stop'} onPress={() => (a.stopReq ? undefined : stopAgent($, a.id))} />
+              )}
               {!isLive && a.answer !== '' && (
                 <Button key={`cp-${a.id}`} plain dimColor label="Copy" onPress={press => void $.ui.copy({ text: a.answer, surface: press.surface })} />
               )}
