@@ -35,12 +35,45 @@ const SPIN = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 const firstLine = (s: string) => s.split('\n').find(l => l.trim()) ?? ''
 const lastLine = (s: string) => s.split('\n').filter(l => l.trim()).pop() ?? ''
 
-// The one argument that says what a tool call is about.
-const KEYS = ['command', 'file_path', 'pattern', 'path', 'url', 'query', 'description', 'prompt', 'skill', 'name']
-const argOf = (input: Record<string, unknown>) => {
-  const key = KEYS.find(k => typeof input[k] === 'string')
-  return key ? clip(String(input[key]).replace(/\/home\/[^/\s]+/g, '~'), 160) : ''
+// Paths read as their last two parts (~/a/b/c/d.ts → …/c/d.ts), so the file name stays in view.
+const short = (s: string) =>
+  s.replace(/\/home\/[^/\s'"]+/g, '~').replace(/(?:~\/|\/)(?:[^\s'"/;|&]+\/)+([^\s'"/;|&]+\/[^\s'"/;|&]+)/g, '…/$1')
+const str = (v: unknown) => (typeof v === 'string' ? v : '')
+
+// The part of a tool call that says what it is about, per tool.
+const argOf = (tool: string, input: Record<string, unknown>) => {
+  const path = short(str(input.file_path) || str(input.notebook_path) || str(input.path))
+  const range = () => {
+    const from = Number(input.offset) || 1
+    const n = Number(input.limit)
+    return n ? `  :${from}–${from + n - 1}` : input.offset ? `  :${from}–` : ''
+  }
+  switch (tool) {
+    // The model's own one-line description beats a long command line.
+    case 'Bash': return clip(str(input.description) || short(firstLine(str(input.command))), 160)
+    case 'Read': return path + range()
+    case 'Grep': return clip(`${str(input.pattern)}${path ? `  in ${path}` : ''}`, 160)
+    case 'Glob': return clip(str(input.pattern) + (path ? `  in ${path}` : ''), 160)
+    case 'WebFetch': return clip(str(input.url).replace(/^https?:\/\//, ''), 160)
+    case 'Agent': case 'Task': return clip(str(input.description) || str(input.prompt), 160)
+  }
+  if (path) return path
+  const key = ['command', 'pattern', 'url', 'query', 'description', 'prompt', 'skill', 'name'].find(k => typeof input[k] === 'string')
+  return key ? clip(short(str(input[key])), 160) : ''
 }
+
+const stepTime = (ms: number) => (ms < 1000 ? `${Math.max(1, Math.round(ms / 10) * 10)}ms` : dur(ms))
+
+// Back-to-back calls of one tool on one target read as a single row with a count.
+const collapse = (steps: Step[]) =>
+  steps.reduce<{ s: Step; n: number }[]>((rows, s) => {
+    const last = rows[rows.length - 1]
+    if (last && last.s.status === 'ok' && s.status === 'ok' && last.s.tool === s.tool && last.s.arg.split('  :')[0] === s.arg.split('  :')[0]) {
+      last.n += 1
+      last.s = { ...s, ms: (last.s.ms ?? 0) + (s.ms ?? 0) }
+    } else rows.push({ s, n: 1 })
+    return rows
+  }, [])
 const toolName = (t: string) => t.replace(/^mcp__(.+?)__/, (_, s: string) => `${s.split(/[-_]/)[0]}·`)
 const toolTone = (t: string) =>
   /^(Bash|BashOutput|KillShell|Monitor)$/.test(t) ? 'bashBorder'
@@ -160,7 +193,7 @@ export const register: Register = on => {
       return next(e)
     }
     if (stopping.has(id)) return { deny: STOPPED }
-    const step: Step = { id: e.tool_use_id, tool: e.tool, arg: argOf(e as unknown as Record<string, unknown>), status: 'run', at: Date.now() }
+    const step: Step = { id: e.tool_use_id, tool: e.tool, arg: argOf(e.tool, e as unknown as Record<string, unknown>), status: 'run', at: Date.now() }
     await patch($, id, a => ({ ...a, tools: a.tools + 1, activity: 'tool', activityAt: Date.now(), steps: [...a.steps, step].slice(-60) }))
     const ran = await next(e)
     const status: Step['status'] = ran.deny !== undefined ? 'deny' : ran.isError ? 'error' : 'ok'
@@ -262,18 +295,20 @@ export const register: Register = on => {
       }
     }
 
-    const stepRow = (s: Step, isLive: boolean) => (
+    const stepRow = ({ s, n }: { s: Step; n: number }, isLive: boolean) => (
       <Box flexDirection="column">
         <Box flexDirection="row" gap={1}>
           <Text color={s.status === 'run' ? 'warning' : s.status === 'ok' ? 'subtle' : 'error'}>
             {s.status === 'run' ? '▸' : s.status === 'ok' ? '✓' : '✗'}
           </Text>
           <Text mono weight="semibold" color={toolTone(s.tool)}>{toolName(s.tool)}</Text>
-          <Box flexGrow={1} flexShrink={1}>
-            <Text mono dimColor={!isLive} wrap="truncate-end">{s.arg}</Text>
+          {/* width 0 lets the argument shrink and truncate, keeping the time column in view */}
+          <Box flexGrow={1} flexShrink={1} width={0}>
+            <Text mono dimColor={!isLive} wrap="truncate-end">{n > 1 ? s.arg.split('  :')[0] : s.arg}</Text>
           </Box>
+          {n > 1 && <Text size="footnote" tabular color="claude">×{n}</Text>}
           <Text size="footnote" tabular color={s.status === 'run' ? 'warning' : 'inactive'}>
-            {s.status === 'run' ? dur(now - s.at) : s.ms !== undefined ? dur(s.ms) : ''}
+            {s.status === 'run' ? dur(now - s.at) : s.ms !== undefined ? stepTime(s.ms) : ''}
           </Text>
         </Box>
         {s.note && (
@@ -307,8 +342,9 @@ export const register: Register = on => {
       const isOpen = expanded.has(a.id)
       const isLive = a.status === 'running'
       const elapsed = a.ms ?? now - a.startedAt
-      const steps = isOpen ? a.steps : isLive ? a.steps.slice(-5) : a.steps.filter(s => s.status !== 'ok').slice(-2)
-      const hidden = a.steps.length - steps.length
+      const rows = collapse(isOpen || isLive ? a.steps : a.steps.filter(s => s.status !== 'ok'))
+      const steps = isOpen ? rows : rows.slice(isLive ? -5 : -2)
+      const hidden = a.steps.length - steps.reduce((t, r) => t + r.n, 0)
       const kids = shown.filter(c => c.parent === a.id)
       return (
         <Box key={`c-${a.id}`} flexDirection="column" marginLeft={depth ? 2 : 0} borderStyle="round" borderColor={tone[a.status]} borderDimColor={!isLive} paddingX={2} paddingY={1} gap={1} hover={{ borderDimColor: false }}>
@@ -341,7 +377,7 @@ export const register: Register = on => {
           {steps.length > 0 && (
             <Box flexDirection="column" gap={1}>
               {hidden > 0 && <Text size="footnote" dimColor>   {hidden} {isLive || isOpen ? 'earlier' : 'more'} step{hidden === 1 ? '' : 's'}</Text>}
-              {steps.map((s, i) => stepRow(s, isLive && i === steps.length - 1))}
+              {steps.map((r, i) => stepRow(r, isLive && i === steps.length - 1))}
             </Box>
           )}
           {isLive && a.said !== '' && (

@@ -38,6 +38,9 @@ test('the pane follows subagents and a workflow run', async ($, on) => {
   for await (const _ of $.turn.step({ turnId: 'x', index: 0, model: 'claude-haiku-5-5', messageCount: 1, agentId: 'a1' })) void _
   await $.tool.call({ tool: 'Read', file_path: '/home/user/app/src/auth/refresh.ts', agentId: 'a1' })
   await $.tool.call({ tool: 'Bash', command: 'grep -rn login src', agentId: 'a1' })
+  await $.tool.call({ tool: 'Read', file_path: '/home/user/app/src/auth/session.ts', offset: 1, limit: 120, agentId: 'a1' })
+  await $.tool.call({ tool: 'Read', file_path: '/home/user/app/src/auth/session.ts', offset: 121, limit: 120, agentId: 'a1' })
+  await $.tool.call({ tool: 'Bash', command: 'D=/tmp/claude-1000/bundled-skills/2.1.330/af1d44dd0ebf088b2a141ef7db15281c/plugin-authoring/types; grep -n Pane $D/claude-code.d.ts | head', description: 'Find the Pane props in the API types', agentId: 'a1' })
   // A main-loop call is not an agent's and stays out of the pane.
   await $.tool.call({ tool: 'Bash', command: 'ls' })
 
@@ -60,6 +63,9 @@ test('the pane follows subagents and a workflow run', async ($, on) => {
   expect(await ui.find({ type: 'Text', text: /^review-changes$/ })).toBeDefined()
   expect((await ui.find({ type: 'Text', text: /exit code 1/ }))?.text).toContain('no such file')
   expect(await ui.find({ type: 'Text', text: /^ls$/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /session\.ts/ }))?.text).toBe('…/auth/session.ts')
+  expect((await ui.find({ type: 'Text', text: /^×2$/ }))?.text).toBe('×2')
+  expect((await ui.find({ type: 'Text', text: /Pane props/ }))?.text).toBe('Find the Pane props in the API types')
 
   // The terminal draws the same tree.
   const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
