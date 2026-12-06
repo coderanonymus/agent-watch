@@ -10,6 +10,12 @@ export type Step = {
   out?: string
   // The argument is prose (a Bash call's description), not code.
   prose?: boolean
+  // A line the agent wrote between its calls, kept in order with them.
+  kind?: 'say'
+  // Shown when the card is open: the full command, a diff of an edit, a written file's start.
+  detail?: { source: string; format?: 'diff'; language?: string; path?: string }
+  // The first lines of what the call returned, when the card is open.
+  outText?: string
 }
 
 // What the agent is doing right now.

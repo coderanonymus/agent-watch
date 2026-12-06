@@ -5,7 +5,7 @@ import type { AgentRow, Filter, RunInfo, Step } from '../types'
 
 const PANE = 'agent-watch'
 // Bump a shape tag when its fields change: it declines what an earlier version stored.
-const agents = atom({ plugin: 'agent-watch', key: 'agents' } as const, [], { shape: 'agents-5' })
+const agents = atom({ plugin: 'agent-watch', key: 'agents' } as const, [], { shape: 'agents-6' })
 const runs = atom({ plugin: 'agent-watch', key: 'runs' } as const, {}, { shape: 'runs-1' })
 const open = atom({ plugin: 'agent-watch', key: 'open' } as const, [], { shape: 'open-1' })
 const filter = atom({ plugin: 'agent-watch', key: 'filter' } as const, 'all', { shape: 'filter-1' })
@@ -62,13 +62,18 @@ const argOf = (tool: string, input: Record<string, unknown>) => {
   return key ? clip(short(str(input[key])), 160) : ''
 }
 
+// Tools whose reply is boilerplate ("The file … has been updated"): their input says it all.
+const QUIET = /^(Edit|Write|MultiEdit|NotebookEdit|TodoWrite)$/
+
+const stripReminders = (s: string) => s.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '')
+
 // One line on what a call returned, from the text the model read.
 const outOf = (tool: string, text: string | undefined) => {
   if (text === undefined) return undefined
-  const lines = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').split('\n').filter(l => l.trim())
+  const lines = stripReminders(text).split('\n').filter(l => l.trim())
   const n = lines.length
   const head = lines[0] ?? ''
-  if (/^(Edit|Write|MultiEdit|NotebookEdit|TodoWrite)$/.test(tool)) return undefined
+  if (QUIET.test(tool)) return undefined
   if (!n) return tool === 'Bash' ? 'no output' : undefined
   if (tool === 'Read') return `${n} line${n === 1 ? '' : 's'}`
   if (tool === 'Grep' || tool === 'Glob') {
@@ -80,13 +85,34 @@ const outOf = (tool: string, text: string | undefined) => {
   return n > 1 ? `${first}   +${n - 1} line${n === 2 ? '' : 's'}` : first
 }
 
+// Code drawn in a card takes tab and newline as its only control characters.
+const clean = (s: string) => s.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')
+const head = (s: string, lines: number, chars: number) => clean(s).split('\n').slice(0, lines).join('\n').slice(0, chars)
+
+// What an open card shows under a call: the full command, an edit as a diff, a written file's start.
+const detailOf = (tool: string, input: Record<string, unknown>): Step['detail'] => {
+  const path = str(input.file_path)
+  if (tool === 'Bash' && str(input.description)) return { source: head(str(input.command), 20, 1500), language: 'bash' }
+  if (tool === 'Edit' && (str(input.old_string) || str(input.new_string))) {
+    const o = head(str(input.old_string), 30, 1200).split('\n')
+    const n = head(str(input.new_string), 30, 1200).split('\n')
+    return { source: [`@@ -1,${o.length} +1,${n.length} @@`, ...o.map(l => `-${l}`), ...n.map(l => `+${l}`)].join('\n'), format: 'diff', path }
+  }
+  if (tool === 'Write' && str(input.content)) return { source: head(str(input.content), 20, 1500), path }
+  return undefined
+}
+
+// Big text only on the latest calls, so the state stays small.
+const keepDetail = (steps: Step[]) =>
+  steps.slice(-60).map((s, i, xs) => (i < xs.length - 30 && (s.detail || s.outText) ? { ...s, detail: undefined, outText: undefined } : s))
+
 const stepTime = (ms: number) => (ms < 1000 ? `${Math.max(1, Math.round(ms / 10) * 10)}ms` : dur(ms))
 
 // Back-to-back calls of one tool on one target read as a single row with a count.
 const collapse = (steps: Step[]) =>
   steps.reduce<{ s: Step; n: number }[]>((rows, s) => {
     const last = rows[rows.length - 1]
-    if (last && last.s.status === 'ok' && s.status === 'ok' && last.s.tool === s.tool && last.s.arg.split('  :')[0] === s.arg.split('  :')[0]) {
+    if (last && !s.kind && !last.s.kind && last.s.status === 'ok' && s.status === 'ok' && last.s.tool === s.tool && last.s.arg.split('  :')[0] === s.arg.split('  :')[0]) {
       last.n += 1
       last.s = { ...s, ms: (last.s.ms ?? 0) + (s.ms ?? 0) }
     } else rows.push({ s, n: 1 })
@@ -227,8 +253,8 @@ export const register: Register = on => {
     if (stopping.has(id)) return { deny: STOPPED }
     const input = e as unknown as Record<string, unknown>
     const prose = (e.tool === 'Bash' && str(input.description) !== '') || e.tool === 'Agent'
-    const step: Step = { id: e.tool_use_id, tool: e.tool, arg: argOf(e.tool, input), prose, status: 'run', at: Date.now() }
-    await patch($, id, a => ({ ...a, tools: a.tools + 1, activity: 'tool', activityAt: Date.now(), steps: [...a.steps, step].slice(-60) }))
+    const step: Step = { id: e.tool_use_id, tool: e.tool, arg: argOf(e.tool, input), prose, detail: detailOf(e.tool, input), status: 'run', at: Date.now() }
+    await patch($, id, a => ({ ...a, tools: a.tools + 1, activity: 'tool', activityAt: Date.now(), steps: keepDetail([...a.steps, step]) }))
     const ran = await next(e)
     const status: Step['status'] = ran.deny !== undefined ? 'deny' : ran.isError ? 'error' : 'ok'
     const note = ran.deny ?? (ran.isError ? ran.text ?? '' : '')
@@ -236,7 +262,7 @@ export const register: Register = on => {
       ...a,
       activity: 'waiting',
       activityAt: Date.now(),
-      steps: a.steps.map(s => (s.id === step.id ? { ...s, status, ms: Date.now() - s.at, note: note ? clip(note, 240) : undefined, out: status === 'ok' ? outOf(e.tool, ran.text) : undefined } : s)),
+      steps: a.steps.map(s => (s.id === step.id ? { ...s, status, ms: Date.now() - s.at, note: note ? clip(note, 240) : undefined, out: status === 'ok' ? outOf(e.tool, ran.text) : undefined, outText: status === 'ok' && !QUIET.test(e.tool) && e.tool !== 'Read' && ran.text ? head(stripReminders(ran.text).trim(), 10, 900) : undefined } : s)),
     }))
     return ran
   })
@@ -257,10 +283,13 @@ export const register: Register = on => {
       if (r.done) {
         const u = r.value.usage
         const said = clip(lastLine(buf), 220)
+        // What it wrote before calling tools joins its timeline; a final answer is the result instead.
+        const words = clip(plain(buf), 400)
+        const say: Step[] = words && r.value.toolUses.length ? [{ id: `say-${e.turnId}-${e.index}`, kind: 'say', tool: '', arg: words, status: 'ok', at: Date.now() }] : []
         await patch($, id, a => {
-          if (!u) return { ...a, said: said || a.said }
+          if (!u) return { ...a, said: said || a.said, steps: keepDetail([...a.steps, ...say]) }
           const ctx = u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens + u.output_tokens
-          return { ...a, said: said || a.said, outTokens: a.outTokens + u.output_tokens, ctx, ctxHistory: [...a.ctxHistory, ctx].slice(-24) }
+          return { ...a, said: said || a.said, steps: keepDetail([...a.steps, ...say]), outTokens: a.outTokens + u.output_tokens, ctx, ctxHistory: [...a.ctxHistory, ctx].slice(-24) }
         })
         return r.value
       }
@@ -304,7 +333,7 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button, Markdown } = $.ui.resolve(e)
+    const { Box, Text, Button, Markdown, Code } = $.ui.resolve(e)
     const frame = SPIN[(await read($, tick)) % SPIN.length]
     const all = await read($, agents)
     const runInfo = await read($, runs)
@@ -341,7 +370,15 @@ export const register: Register = on => {
       }
     }
 
-    const stepRow = ({ s, n }: { s: Step; n: number }, isLive: boolean, showOut: boolean) => (
+    const stepRow = ({ s, n }: { s: Step; n: number }, isLive: boolean, showOut: boolean, isOpen: boolean) =>
+      s.kind === 'say' ? (
+        <Box flexDirection="row" gap={1}>
+          <Text color="claude">“</Text>
+          <Box flexGrow={1} flexShrink={1} width={0}>
+            <Text italic color="claude" dimColor={!isLive} wrap={isOpen ? 'wrap' : 'truncate-end'}>{s.arg}</Text>
+          </Box>
+        </Box>
+      ) : (
       <Box flexDirection="column">
         <Box flexDirection="row" gap={1}>
           <Text color={s.status === 'run' ? 'warning' : s.status === 'ok' ? 'subtle' : 'error'}>
@@ -364,7 +401,17 @@ export const register: Register = on => {
         )}
         {s.note && (
           <Box paddingLeft={2}>
-            <Text size="footnote" color="error" wrap="truncate-end">{s.status === 'deny' ? 'denied: ' : ''}{s.note}</Text>
+            <Text size="footnote" color="error" wrap={isOpen ? 'wrap' : 'truncate-end'}>{s.status === 'deny' ? 'denied: ' : ''}{s.note}</Text>
+          </Box>
+        )}
+        {isOpen && s.detail && (
+          <Box paddingLeft={2} marginTop={1}>
+            <Code source={s.detail.source} format={s.detail.format} language={s.detail.language} path={s.detail.path || undefined} wrap={s.detail.format === 'diff' ? 'truncate-end' : 'wrap'} />
+          </Box>
+        )}
+        {isOpen && s.outText && (
+          <Box paddingLeft={2} marginTop={1}>
+            <Code source={s.outText} wrap="truncate-end" />
           </Box>
         )}
       </Box>
@@ -404,8 +451,8 @@ export const register: Register = on => {
       const isOpen = expanded.has(a.id)
       const isLive = a.status === 'running'
       const elapsed = a.ms ?? now - a.startedAt
-      const rows = collapse(isOpen || isLive ? a.steps : a.steps.filter(s => s.status !== 'ok'))
-      const steps = isOpen ? rows : rows.slice(isLive ? -5 : -2)
+      const rows = collapse(isOpen || isLive ? a.steps : a.steps.filter(s => s.status !== 'ok' && !s.kind))
+      const steps = isOpen ? rows : rows.slice(isLive ? -6 : -2)
       const hidden = a.steps.length - steps.reduce((t, r) => t + r.n, 0)
       const kids = shown.filter(c => c.parent === a.id)
       return (
@@ -443,12 +490,12 @@ export const register: Register = on => {
                   <Button key={`h-${a.id}`} plain dimColor label={`${hidden} ${isLive ? 'earlier' : 'more'} step${hidden === 1 ? '' : 's'} ▸`} onPress={toggle(a.id)} />
                 </Box>
               )}
-              {steps.map((r, i) => stepRow(r, isLive && i === steps.length - 1, isOpen || (isLive && i >= steps.length - 2)))}
+              {steps.map((r, i) => stepRow(r, isLive && i === steps.length - 1, isOpen || (isLive && i >= steps.length - 2), isOpen))}
             </Box>
           )}
           {isLive && a.activity === 'thinking' && a.thought !== '' ? (
             <Box><Text italic dimColor wrap="wrap">∴ {a.thought}</Text></Box>
-          ) : isLive && a.said !== '' ? (
+          ) : isLive && a.activity === 'writing' && a.said !== '' ? (
             <Box><Text italic color="claude" wrap="wrap">“{a.said}”</Text></Box>
           ) : null}
           {!isLive && a.answer !== '' && !isOpen && (
@@ -498,7 +545,10 @@ export const register: Register = on => {
                 <Text color={isDone ? (bad ? 'error' : 'success') : 'claude'} weight="bold">{isDone ? (bad ? '✗' : '✓') : '◆'}</Text>
                 <Text weight="bold" wrap="truncate-end">{name}</Text>
               </Box>
-              <Text size="caption" tabular dimColor>{fin}/{members.length} · {dur(t1 - t0)}</Text>
+              <Box flexDirection="row" gap={2} alignItems="center">
+                <Text size="caption" tabular dimColor>{fin}/{members.length} · {dur(t1 - t0)}</Text>
+                {isDone && <Button key={`g-${run}`} plain dimColor label={expanded.has(`run:${run}`) ? 'Hide' : `Show ${members.length}`} onPress={toggle(`run:${run}`)} />}
+              </Box>
             </Box>
             {info?.description ? <Text size="caption" dimColor wrap="truncate-end">{info.description}</Text> : <Text size="caption" mono dimColor>{run}</Text>}
           </Box>
@@ -509,7 +559,8 @@ export const register: Register = on => {
               </Box>
             ))}
           </Box>
-          <Box flexDirection="column" gap={2}>{order(members).map(m => card(m))}</Box>
+          {/* A finished run folds to its header; Show opens it again. */}
+          {(!isDone || expanded.has(`run:${run}`)) && <Box flexDirection="column" gap={2}>{order(members).map(m => card(m))}</Box>}
         </Box>
       )
     }

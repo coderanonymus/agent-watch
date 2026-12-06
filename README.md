@@ -10,14 +10,16 @@ Each agent gets a card with:
 
 - what it is doing right now (thinking, writing, running a tool, waiting for the model) and for how long
 - every tool call, summarized per tool (a Bash call's own description, a Read's file and line range, a Grep's pattern and folder), with its duration; repeated calls on one file collapse to ×N
+- what the agent says between its calls, in order with them, so the card reads as a running log
 - what the latest calls returned (`↳ 120 lines`, the first line of a command's output); failed or denied steps show their error
 - its live thinking while it thinks, and a warning when the model hasn't replied for over 90 seconds
 - the line the agent is currently writing
 - turns, tool count, output tokens, context size (with a small sparkline), time in tools versus the model, and cost where the engine reports it
 - its final result, as Markdown, with a Copy button
+- **More** opens the full log: each Bash call's full command, every edit as a coloured diff, the start of each written file, and the first lines of what each call returned
 - a **Stop** button while it runs: a background agent is stopped at once; a workflow agent ends at its next tool call or model request
 
-Workflow agents are grouped under the workflow's name with a per-agent progress bar. Agents spawned by other agents nest inside their parent's card. Filter by All / Working / Failed (keys `1` `2` `3` while the pane has focus), and clear finished cards in one click. The status line shows how many agents are working, and a toast tells you when an agent fails or the last one finishes, even with the pane closed.
+Workflow agents are grouped under the workflow's name with a per-agent progress bar. A finished workflow folds down to its header line; **Show** opens it again. Agents spawned by other agents nest inside their parent's card. Filter by All / Working / Failed (keys `1` `2` `3` while the pane has focus), and clear finished cards in one click. The status line shows how many agents are working, and a toast tells you when an agent fails or the last one finishes, even with the pane closed.
 
 ## Install
 

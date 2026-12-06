@@ -36,7 +36,7 @@ test('the pane follows subagents and a workflow run', async ($, on) => {
   on('turn.step', async function* (_, e) {
     yield { kind: 'thinking', index: 0, text: 'The refresh path is the likely culprit.', ref: 0 }
     yield { kind: 'text', index: 1, text: 'Checking the auth handler for the token refresh.\n', ref: 0 }
-    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage }
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [{ id: 'u1', name: 'Read', input: {} }], stopReason: 'tool_use', usage }
   })
   on('turn.complete', (_, e) => ({ text: e.answer }))
 
@@ -48,6 +48,7 @@ test('the pane follows subagents and a workflow run', async ($, on) => {
   await $.tool.call({ tool: 'Read', file_path: '/home/user/app/src/auth/session.ts', offset: 1, limit: 120, agentId: 'a1' })
   await $.tool.call({ tool: 'Read', file_path: '/home/user/app/src/auth/session.ts', offset: 121, limit: 120, agentId: 'a1' })
   await $.tool.call({ tool: 'Bash', command: 'D=/tmp/claude-1000/bundled-skills/2.1.330/af1d44dd0ebf088b2a141ef7db15281c/plugin-authoring/types; grep -n Pane $D/claude-code.d.ts | head', description: 'Find the Pane props in the API types', agentId: 'a1' })
+  await $.tool.call({ tool: 'Edit', file_path: '/home/user/app/src/auth/refresh.ts', old_string: 'if (expired) return', new_string: 'if (expired) return refresh()', agentId: 'a1' })
   // A main-loop call is not an agent's and stays out of the pane.
   await $.tool.call({ tool: 'Bash', command: 'ls' })
 
@@ -74,13 +75,22 @@ test('the pane follows subagents and a workflow run', async ($, on) => {
   expect((await ui.find({ type: 'Text', text: /^×2$/ }))?.text).toBe('×2')
   expect((await ui.find({ type: 'Text', text: /Pane props/ }))?.text).toBe('Find the Pane props in the API types')
   // The last steps of a running agent show what they returned.
-  expect((await ui.find({ type: 'Text', text: /↳ 3 lines/ }))?.text).toBe('↳ 3 lines')
   expect((await ui.find({ type: 'Text', text: /↳ src\/login/ }))?.text).toBe('↳ src/login.ts:12: login()   +1 line')
 
   // The terminal draws the same tree.
   const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await term.find({ type: 'Text', text: /^Hunt auth bug$/ }))?.text).toBe('Hunt auth bug')
   await term.unmount()
+
+  // What the agent wrote before its calls sits in its timeline.
+  expect((await ui.find({ type: 'Text', text: /^Checking the auth handler/ }))?.text).toBe('Checking the auth handler for the token refresh.')
+  // An open card shows the full command and the edit as a diff.
+  await ui.press({ key: 't-a1' })
+  const codes = await ui.findAll({ type: 'Code' })
+  expect((await ui.find({ type: 'Text', text: /↳ 3 lines/ }))?.text).toBe('↳ 3 lines')
+  expect(codes.some(c => JSON.stringify(c).includes('grep -n Pane'))).toBe(true)
+  expect(codes.some(c => JSON.stringify(c).includes('+if (expired) return refresh()'))).toBe(true)
+  await ui.press({ key: 't-a1' })
 
   // Filters narrow the list.
   await ui.press({ key: 'f-failed' })
