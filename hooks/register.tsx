@@ -1,11 +1,11 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Activity, AgentRow, Filter, RunInfo, Step } from '../types'
+import type { AgentRow, Filter, RunInfo, Step } from '../types'
 
 const PANE = 'agent-watch'
 // Bump a shape tag when its fields change: it declines what an earlier version stored.
-const agents = atom({ plugin: 'agent-watch', key: 'agents' } as const, [], { shape: 'agents-4' })
+const agents = atom({ plugin: 'agent-watch', key: 'agents' } as const, [], { shape: 'agents-5' })
 const runs = atom({ plugin: 'agent-watch', key: 'runs' } as const, {}, { shape: 'runs-1' })
 const open = atom({ plugin: 'agent-watch', key: 'open' } as const, [], { shape: 'open-1' })
 const filter = atom({ plugin: 'agent-watch', key: 'filter' } as const, 'all', { shape: 'filter-1' })
@@ -62,6 +62,24 @@ const argOf = (tool: string, input: Record<string, unknown>) => {
   return key ? clip(short(str(input[key])), 160) : ''
 }
 
+// One line on what a call returned, from the text the model read.
+const outOf = (tool: string, text: string | undefined) => {
+  if (text === undefined) return undefined
+  const lines = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').split('\n').filter(l => l.trim())
+  const n = lines.length
+  const head = lines[0] ?? ''
+  if (/^(Edit|Write|MultiEdit|NotebookEdit|TodoWrite)$/.test(tool)) return undefined
+  if (!n) return tool === 'Bash' ? 'no output' : undefined
+  if (tool === 'Read') return `${n} line${n === 1 ? '' : 's'}`
+  if (tool === 'Grep' || tool === 'Glob') {
+    const found = head.match(/^Found (\d+) (\w+)/)
+    if (found) return `${found[1] ?? ''} ${found[2] ?? ''}`
+    return /^no (files|matches)/i.test(head) ? 'no matches' : `${n} result${n === 1 ? '' : 's'}`
+  }
+  const first = clip(short(head), 160)
+  return n > 1 ? `${first}   +${n - 1} line${n === 2 ? '' : 's'}` : first
+}
+
 const stepTime = (ms: number) => (ms < 1000 ? `${Math.max(1, Math.round(ms / 10) * 10)}ms` : dur(ms))
 
 // Back-to-back calls of one tool on one target read as a single row with a count.
@@ -88,7 +106,7 @@ const toolTone = (t: string) =>
 
 const blank = (id: string): AgentRow => ({
   id, label: id.slice(0, 12), prompt: '', type: 'agent', status: 'running', activity: 'starting', activityAt: Date.now(),
-  turns: 0, tools: 0, steps: [], said: '', answer: '', outTokens: 0, ctx: 0, ctxHistory: [], startedAt: Date.now(),
+  turns: 0, tools: 0, steps: [], said: '', thought: '', answer: '', outTokens: 0, ctx: 0, ctxHistory: [], startedAt: Date.now(),
 })
 
 async function patch($: EngineInterface, id: string, fn: (a: AgentRow) => AgentRow) {
@@ -102,11 +120,6 @@ async function patch($: EngineInterface, id: string, fn: (a: AgentRow) => AgentR
   } catch {
     // display only: never fail the agent over it
   }
-}
-
-async function setActivity($: EngineInterface, id: string, activity: Activity) {
-  const cur = (await read($, agents)).find(a => a.id === id)
-  if (cur && cur.activity !== activity) await patch($, id, a => ({ ...a, activity, activityAt: Date.now() }))
 }
 
 // Cost and context window come from the engine's own agent list; workflow agents are not on it.
@@ -128,12 +141,30 @@ async function poll($: EngineInterface) {
 const stopping = new Set<string>()
 const STOPPED = 'Stopped from the agent-watch pane.'
 
+// Agents started since nothing was running, for the toast when they have all ended.
+const batch = new Set<string>()
+
 async function stopAgent($: EngineInterface, id: string) {
   stopping.add(id)
   await patch($, id, a => ({ ...a, stopReq: true }))
   // A background agent is a task the engine can kill at once, its running tool included.
   // Others (workflow agents) end at their next tool call or model request, through the hooks below.
   await $.tool.call({ tool: 'TaskStop', task_id: id }).catch(() => undefined)
+}
+
+// A toast when an agent fails, and one when the last of a batch ends: the pane may be closed.
+async function announce($: EngineInterface, id: string) {
+  const list = await read($, agents)
+  const me = list.find(a => a.id === id)
+  if (me?.status === 'error') void $.ui.toast(`✗ ${me.label} failed`)
+  if (list.some(a => a.status === 'running') || batch.size === 0) return
+  const ended = list.filter(a => batch.has(a.id))
+  batch.clear()
+  const bad = ended.filter(a => a.status === 'error').length
+  const stopped = ended.filter(a => a.status === 'stopped').length
+  const extra = [bad ? `${bad} failed` : '', stopped ? `${stopped} stopped` : ''].filter(Boolean).join(', ')
+  const what = ended.length === 1 ? ended[0]?.label ?? 'Agent' : `All ${ended.length} agents`
+  void $.ui.toast(`${bad ? '✗' : stopped === ended.length ? '■' : '✓'} ${what} finished${extra ? ` (${extra})` : ''}`)
 }
 
 // Workflow tool calls by id, so a run's agents can show the workflow's name.
@@ -162,6 +193,7 @@ export const register: Register = on => {
     // A resumed run may carry no call id: fall back to the latest Workflow call.
     const known = pendingRuns.get(e.tool_use_id) ?? lastRun
     if (run && known) await update($, runs, all => (all[run] ? all : { ...all, [run]: known })).catch(() => {})
+    batch.add(r.agentId)
     await patch($, r.agentId, a => ({
       ...a,
       parent: e.parentAgentId,
@@ -193,7 +225,9 @@ export const register: Register = on => {
       return next(e)
     }
     if (stopping.has(id)) return { deny: STOPPED }
-    const step: Step = { id: e.tool_use_id, tool: e.tool, arg: argOf(e.tool, e as unknown as Record<string, unknown>), status: 'run', at: Date.now() }
+    const input = e as unknown as Record<string, unknown>
+    const prose = (e.tool === 'Bash' && str(input.description) !== '') || e.tool === 'Agent'
+    const step: Step = { id: e.tool_use_id, tool: e.tool, arg: argOf(e.tool, input), prose, status: 'run', at: Date.now() }
     await patch($, id, a => ({ ...a, tools: a.tools + 1, activity: 'tool', activityAt: Date.now(), steps: [...a.steps, step].slice(-60) }))
     const ran = await next(e)
     const status: Step['status'] = ran.deny !== undefined ? 'deny' : ran.isError ? 'error' : 'ok'
@@ -202,7 +236,7 @@ export const register: Register = on => {
       ...a,
       activity: 'waiting',
       activityAt: Date.now(),
-      steps: a.steps.map(s => (s.id === step.id ? { ...s, status, ms: Date.now() - s.at, note: note ? clip(note, 240) : undefined } : s)),
+      steps: a.steps.map(s => (s.id === step.id ? { ...s, status, ms: Date.now() - s.at, note: note ? clip(note, 240) : undefined, out: status === 'ok' ? outOf(e.tool, ran.text) : undefined } : s)),
     }))
     return ran
   })
@@ -215,7 +249,9 @@ export const register: Register = on => {
     void patch($, id, a => ({ ...a, model: e.model, turns: a.turns + 1, activity: 'waiting', activityAt: Date.now() }))
     const it = next(e)
     let buf = ''
+    let thinking = ''
     let last = 0
+    let lastThought = 0
     for (;;) {
       const r = await it.next()
       if (r.done) {
@@ -229,7 +265,14 @@ export const register: Register = on => {
         return r.value
       }
       const c = r.value
-      if (c.kind === 'thinking') void setActivity($, id, 'thinking').catch(() => {})
+      if (c.kind === 'thinking') {
+        thinking += c.text
+        if (Date.now() - lastThought > 500) {
+          lastThought = Date.now()
+          const thought = clip(lastLine(thinking), 200)
+          void patch($, id, a => ({ ...a, thought, activity: 'thinking', activityAt: a.activity === 'thinking' ? a.activityAt : Date.now() }))
+        }
+      }
       if (c.kind === 'text') {
         buf += c.text
         if (Date.now() - last > 350) {
@@ -255,6 +298,7 @@ export const register: Register = on => {
         ms: Date.now() - a.startedAt,
         steps: a.steps.map(s => (s.status === 'run' ? { ...s, status: 'ok' } : s)),
       }))
+      await announce($, id).catch(() => {})
     }
     return ran
   })
@@ -282,20 +326,22 @@ export const register: Register = on => {
     const totalUsd = all.reduce((s, a) => s + (a.usd ?? 0), 0)
     const shown = view === 'running' ? running : view === 'failed' ? failed : all
 
+    // A model request with no reply for this long reads as stuck.
+    const isSlow = (a: AgentRow) => a.activity === 'waiting' && now - a.activityAt > 90_000
     const activityText = (a: AgentRow) => {
       if (a.stopReq) return 'Stopping…'
       const t = dur(now - a.activityAt)
       const cur = [...a.steps].reverse().find(s => s.status === 'run')
       switch (a.activity) {
         case 'starting': return `Starting · ${t}`
-        case 'waiting': return `Waiting for model · ${t}`
+        case 'waiting': return isSlow(a) ? `No reply from the model for ${t}` : `Waiting for model · ${t}`
         case 'thinking': return `Thinking · ${t}`
         case 'writing': return `Writing · ${t}`
         case 'tool': return cur ? `Running ${toolName(cur.tool)} · ${t}` : `Running tools · ${t}`
       }
     }
 
-    const stepRow = ({ s, n }: { s: Step; n: number }, isLive: boolean) => (
+    const stepRow = ({ s, n }: { s: Step; n: number }, isLive: boolean, showOut: boolean) => (
       <Box flexDirection="column">
         <Box flexDirection="row" gap={1}>
           <Text color={s.status === 'run' ? 'warning' : s.status === 'ok' ? 'subtle' : 'error'}>
@@ -304,13 +350,18 @@ export const register: Register = on => {
           <Text mono weight="semibold" color={toolTone(s.tool)}>{toolName(s.tool)}</Text>
           {/* width 0 lets the argument shrink and truncate, keeping the time column in view */}
           <Box flexGrow={1} flexShrink={1} width={0}>
-            <Text mono dimColor={!isLive} wrap="truncate-end">{n > 1 ? s.arg.split('  :')[0] : s.arg}</Text>
+            <Text mono={!s.prose} dimColor={!isLive} wrap="truncate-end">{n > 1 ? s.arg.split('  :')[0] : s.arg}</Text>
           </Box>
           {n > 1 && <Text size="footnote" tabular color="claude">×{n}</Text>}
           <Text size="footnote" tabular color={s.status === 'run' ? 'warning' : 'inactive'}>
             {s.status === 'run' ? dur(now - s.at) : s.ms !== undefined ? stepTime(s.ms) : ''}
           </Text>
         </Box>
+        {showOut && s.out && (
+          <Box paddingLeft={2}>
+            <Text size="footnote" mono dimColor wrap="truncate-end">↳ {s.out}</Text>
+          </Box>
+        )}
         {s.note && (
           <Box paddingLeft={2}>
             <Text size="footnote" color="error" wrap="truncate-end">{s.status === 'deny' ? 'denied: ' : ''}{s.note}</Text>
@@ -327,13 +378,24 @@ export const register: Register = on => {
     }
 
     const contextRow = (a: AgentRow) => {
-      if (!a.ctx) return null
       const pct = a.ctxMax ? Math.round((a.ctx / a.ctxMax) * 100) : undefined
+      // Where the time went: tool calls (run one after another, mostly) versus the model.
+      const toolMs = a.steps.reduce((t, s) => t + (s.ms ?? (s.status === 'run' ? now - s.at : 0)), 0)
+      const total = a.ms ?? now - a.startedAt
+      // Under a second of tool time says nothing: leave the split out.
+      const showTime = toolMs >= 1000
+      if (!a.ctx && !showTime) return null
       return (
-        <Box flexDirection="row" gap={1}>
-          <Text size="footnote" dimColor>context</Text>
-          <Text size="footnote" mono color={pct !== undefined && pct > 80 ? 'error' : 'claude'}>{spark(a.ctxHistory)}</Text>
-          <Text size="footnote" tabular dimColor>{num(a.ctx)}{pct !== undefined ? ` · ${pct}%` : ''}</Text>
+        <Box flexDirection="row" gap={1} flexWrap="wrap">
+          {a.ctx > 0 && <Text size="footnote" dimColor>context</Text>}
+          {a.ctx > 0 && <Text size="footnote" mono dimColor={pct === undefined || pct <= 80} color={pct !== undefined && pct > 80 ? 'error' : 'claude'}>{spark(a.ctxHistory)}</Text>}
+          {a.ctx > 0 && <Text size="footnote" tabular dimColor>{num(a.ctx)}{pct !== undefined ? ` · ${pct}%` : ''}</Text>}
+          {a.ctx > 0 && showTime && <Text size="footnote" dimColor>  ·  </Text>}
+          {showTime && (
+            <Text size="footnote" tabular dimColor>
+              tools {dur(toolMs)} · model {dur(Math.max(0, total - toolMs))}
+            </Text>
+          )}
         </Box>
       )
     }
@@ -357,7 +419,7 @@ export const register: Register = on => {
             </Box>
             <Text tabular weight={isLive ? 'semibold' : 'regular'} color={isLive ? 'warning' : 'inactive'}>{dur(elapsed)}</Text>
           </Box>
-          {isLive && <Text color="warning">{activityText(a)}</Text>}
+          {isLive && <Text color={isSlow(a) ? 'error' : 'warning'}>{activityText(a)}</Text>}
           </Box>
           <Box flexDirection="column">
           <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={2}>
@@ -376,13 +438,19 @@ export const register: Register = on => {
           </Box>
           {steps.length > 0 && (
             <Box flexDirection="column" gap={1}>
-              {hidden > 0 && <Text size="footnote" dimColor>   {hidden} {isLive || isOpen ? 'earlier' : 'more'} step{hidden === 1 ? '' : 's'}</Text>}
-              {steps.map((r, i) => stepRow(r, isLive && i === steps.length - 1))}
+              {hidden > 0 && (
+                <Box paddingLeft={2}>
+                  <Button key={`h-${a.id}`} plain dimColor label={`${hidden} ${isLive ? 'earlier' : 'more'} step${hidden === 1 ? '' : 's'} ▸`} onPress={toggle(a.id)} />
+                </Box>
+              )}
+              {steps.map((r, i) => stepRow(r, isLive && i === steps.length - 1, isOpen || (isLive && i >= steps.length - 2)))}
             </Box>
           )}
-          {isLive && a.said !== '' && (
+          {isLive && a.activity === 'thinking' && a.thought !== '' ? (
+            <Box><Text italic dimColor wrap="wrap">∴ {a.thought}</Text></Box>
+          ) : isLive && a.said !== '' ? (
             <Box><Text italic color="claude" wrap="wrap">“{a.said}”</Text></Box>
-          )}
+          ) : null}
           {!isLive && a.answer !== '' && !isOpen && (
             <Box><Text dimColor wrap="wrap">{clip(plain(a.answer), 240)}</Text></Box>
           )}
@@ -446,8 +514,8 @@ export const register: Register = on => {
       )
     }
 
-    const chip = (f: Filter, label: string) => (
-      <Button key={`f-${f}`} variant={view === f ? 'primary' : 'secondary'} label={label} onPress={setView(f)} />
+    const chip = (f: Filter, label: string, hotkey: string) => (
+      <Button key={`f-${f}`} hotkey={hotkey} variant={view === f ? 'primary' : 'secondary'} label={label} onPress={setView(f)} />
     )
 
     return (
@@ -471,9 +539,9 @@ export const register: Register = on => {
         )}
         {all.length > 0 && (
           <Box flexDirection="row" gap={1} flexWrap="wrap" alignItems="center">
-            {chip('all', `All ${all.length}`)}
-            {chip('running', `Working ${running.length}`)}
-            {chip('failed', `Failed ${failed.length}`)}
+            {chip('all', `All ${all.length}`, '1')}
+            {chip('running', `Working ${running.length}`, '2')}
+            {chip('failed', `Failed ${failed.length}`, '3')}
             <Box flexGrow={1} />
             {done.length + failed.length > 0 && <Button key="clear" plain dimColor label="Clear finished" onPress={clearDone} />}
           </Box>

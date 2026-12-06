@@ -26,9 +26,16 @@ test('the pane follows subagents and a workflow run', async ($, on) => {
   on('agent.list', () => ({ value: [] }))
   on('ui.status', () => ({ value: undefined }))
   on('ui.copy', () => ({ value: { isCopied: true } }))
-  on('tool.call', (_, e) => ((e as { command?: string }).command === 'false' ? { isError: true, result: null, text: 'exit code 1: no such file' } : { result: {} }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('tool.call', (_, e) => {
+    const input = e as { command?: string; file_path?: string }
+    if (input.command === 'false') return { isError: true, result: null, text: 'exit code 1: no such file' }
+    if (e.tool === 'Read') return { result: {}, text: '1\tconst a = 1\n2\tconst b = 2\n3\texport { a, b }' }
+    return { result: {}, text: 'src/login.ts:12: login()\nsrc/auth.ts:3: login' }
+  })
   on('turn.step', async function* (_, e) {
-    yield { kind: 'text', index: 0, text: 'Checking the auth handler for the token refresh.\n', ref: 0 }
+    yield { kind: 'thinking', index: 0, text: 'The refresh path is the likely culprit.', ref: 0 }
+    yield { kind: 'text', index: 1, text: 'Checking the auth handler for the token refresh.\n', ref: 0 }
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage }
   })
   on('turn.complete', (_, e) => ({ text: e.answer }))
@@ -66,6 +73,9 @@ test('the pane follows subagents and a workflow run', async ($, on) => {
   expect((await ui.find({ type: 'Text', text: /session\.ts/ }))?.text).toBe('…/auth/session.ts')
   expect((await ui.find({ type: 'Text', text: /^×2$/ }))?.text).toBe('×2')
   expect((await ui.find({ type: 'Text', text: /Pane props/ }))?.text).toBe('Find the Pane props in the API types')
+  // The last steps of a running agent show what they returned.
+  expect((await ui.find({ type: 'Text', text: /↳ 3 lines/ }))?.text).toBe('↳ 3 lines')
+  expect((await ui.find({ type: 'Text', text: /↳ src\/login/ }))?.text).toBe('↳ src/login.ts:12: login()   +1 line')
 
   // The terminal draws the same tree.
   const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -80,6 +90,11 @@ test('the pane follows subagents and a workflow run', async ($, on) => {
 
 test('Stop ends a running agent: its task is stopped and its next calls are refused', async ($, on) => {
   const stopped: string[] = []
+  const toasts: string[] = []
+  on('ui.toast', (_, e) => {
+    toasts.push(String((e as { text?: string }).text))
+    return { value: undefined }
+  })
   on('agent.spawn', () => ({ model: 'm', agentId: 'b1' }))
   on('agent.list', () => ({ value: [] }))
   on('ui.status', () => ({ value: undefined }))
@@ -101,5 +116,6 @@ test('Stop ends a running agent: its task is stopped and its next calls are refu
   await $.turn.complete({ answer: '', durationMs: 10, isAborted: true, turnId: 't', agentId: 'b1', reason: 'aborted' })
   expect(await ui.find({ type: 'Button', text: /Stop/ })).toBeUndefined()
   expect((await ui.find({ type: 'Text', text: /^■$/ }))?.text).toBe('■')
+  expect(toasts).toEqual(['■ Long job finished (1 stopped)'])
   await ui.unmount()
 })

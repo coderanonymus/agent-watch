@@ -6,6 +6,10 @@ export type Step = {
   at: number
   ms?: number
   note?: string
+  // One line on what the call returned ("120 lines", the first line of output).
+  out?: string
+  // The argument is prose (a Bash call's description), not code.
+  prose?: boolean
 }
 
 // What the agent is doing right now.
@@ -29,6 +33,8 @@ export type AgentRow = {
   tools: number
   steps: Step[]
   said: string
+  // The last line of the agent's visible thinking, while it thinks.
+  thought: string
   answer: string
   outTokens: number
   ctx: number

@@ -9,13 +9,15 @@ A Claude Code mod that shows what your subagents and workflow agents are doing, 
 Each agent gets a card with:
 
 - what it is doing right now (thinking, writing, running a tool, waiting for the model) and for how long
-- every tool call with its main argument and duration; failed or denied steps show their error
+- every tool call, summarized per tool (a Bash call's own description, a Read's file and line range, a Grep's pattern and folder), with its duration; repeated calls on one file collapse to ×N
+- what the latest calls returned (`↳ 120 lines`, the first line of a command's output); failed or denied steps show their error
+- its live thinking while it thinks, and a warning when the model hasn't replied for over 90 seconds
 - the line the agent is currently writing
-- turns, tool count, output tokens, context size (with a small sparkline) and cost where the engine reports it
+- turns, tool count, output tokens, context size (with a small sparkline), time in tools versus the model, and cost where the engine reports it
 - its final result, as Markdown, with a Copy button
 - a **Stop** button while it runs: a background agent is stopped at once; a workflow agent ends at its next tool call or model request
 
-Workflow agents are grouped under the workflow's name with a per-agent progress bar. Agents spawned by other agents nest inside their parent's card. Filter by All / Working / Failed, and clear finished cards in one click. The status line shows how many agents are working.
+Workflow agents are grouped under the workflow's name with a per-agent progress bar. Agents spawned by other agents nest inside their parent's card. Filter by All / Working / Failed (keys `1` `2` `3` while the pane has focus), and clear finished cards in one click. The status line shows how many agents are working, and a toast tells you when an agent fails or the last one finishes, even with the pane closed.
 
 ## Install
 
