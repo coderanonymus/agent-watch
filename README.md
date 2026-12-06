@@ -2,6 +2,10 @@
 
 A Claude Code mod that shows what your subagents and workflow agents are doing, live, in an **Agents** pane beside the chat — instead of a bare "workflow 1/4" counter.
 
+<p align="center"><img src="docs/screenshot.png" alt="The Agents pane: a review-changes workflow with three agents and per-agent progress bar, plus a running Explore subagent showing its tool calls and current line" width="460"></p>
+
+<p align="center"><sub>A render of the pane from the mod's test data; the app's own styling differs slightly.</sub></p>
+
 Each agent gets a card with:
 
 - what it is doing right now (thinking, writing, running a tool, waiting for the model) and for how long
