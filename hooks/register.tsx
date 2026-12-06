@@ -1,0 +1,440 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
+
+import type { Activity, AgentRow, Filter, RunInfo, Step } from '../types'
+
+const PANE = 'agent-watch'
+// Bump a shape tag when its fields change: it declines what an earlier version stored.
+const agents = atom({ plugin: 'agent-watch', key: 'agents' } as const, [], { shape: 'agents-3' })
+const runs = atom({ plugin: 'agent-watch', key: 'runs' } as const, {}, { shape: 'runs-1' })
+const open = atom({ plugin: 'agent-watch', key: 'open' } as const, [], { shape: 'open-1' })
+const filter = atom({ plugin: 'agent-watch', key: 'filter' } as const, 'all', { shape: 'filter-1' })
+const tick = atom({ plugin: 'agent-watch', key: 'tick' } as const, 0, { shape: 'tick-1' })
+
+// ---------- formatting ----------
+
+const clip = (s: string, n: number) => {
+  const one = s.replace(/\s+/g, ' ').trim()
+  return one.length > n ? one.slice(0, n - 1) + '…' : one
+}
+const dur = (ms: number) => {
+  const s = Math.max(0, Math.round(ms / 1000))
+  if (s < 60) return `${s}s`
+  if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`
+  return `${Math.floor(s / 3600)}h ${String(Math.floor(s / 60) % 60).padStart(2, '0')}m`
+}
+const num = (n: number) => (n < 1000 ? String(n) : n < 1e6 ? `${(n / 1000).toFixed(n < 1e4 ? 1 : 0)}k` : `${(n / 1e6).toFixed(1)}M`)
+const usd = (n: number) => (n < 0.01 ? '<$0.01' : `$${n.toFixed(2)}`)
+const BARS = '▁▂▃▄▅▆▇█'
+const spark = (xs: number[]) => {
+  const max = Math.max(...xs, 1)
+  return xs.map(x => BARS[Math.min(7, Math.floor((x / max) * 7.99))]).join('')
+}
+const plain = (s: string) => s.replace(/```[\s\S]*?```/g, ' ').replace(/[*_`#>]+/g, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+const SPIN = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+const firstLine = (s: string) => s.split('\n').find(l => l.trim()) ?? ''
+const lastLine = (s: string) => s.split('\n').filter(l => l.trim()).pop() ?? ''
+
+// The one argument that says what a tool call is about.
+const KEYS = ['command', 'file_path', 'pattern', 'path', 'url', 'query', 'description', 'prompt', 'skill', 'name']
+const argOf = (input: Record<string, unknown>) => {
+  const key = KEYS.find(k => typeof input[k] === 'string')
+  return key ? clip(String(input[key]).replace(/\/home\/[^/\s]+/g, '~'), 160) : ''
+}
+const toolName = (t: string) => t.replace(/^mcp__(.+?)__/, (_, s: string) => `${s.split(/[-_]/)[0]}·`)
+const toolTone = (t: string) =>
+  /^(Bash|BashOutput|KillShell|Monitor)$/.test(t) ? 'bashBorder'
+  : /^(Read|Grep|Glob|LS|LSP|NotebookRead)$/.test(t) ? 'suggestion'
+  : /^(Edit|Write|MultiEdit|NotebookEdit)$/.test(t) ? 'success'
+  : /^(WebFetch|WebSearch)$/.test(t) ? 'ide'
+  : /^(Agent|Task|SendMessage|Workflow)$/.test(t) ? 'claude'
+  : t.startsWith('mcp__') ? 'merged'
+  : 'permission'
+
+// ---------- state writes ----------
+
+const blank = (id: string): AgentRow => ({
+  id, label: id.slice(0, 12), prompt: '', type: 'agent', status: 'running', activity: 'starting', activityAt: Date.now(),
+  turns: 0, tools: 0, steps: [], said: '', answer: '', outTokens: 0, ctx: 0, ctxHistory: [], startedAt: Date.now(),
+})
+
+async function patch($: EngineInterface, id: string, fn: (a: AgentRow) => AgentRow) {
+  try {
+    await update($, agents, list => {
+      const base = list.some(a => a.id === id) ? list : [...list, blank(id)]
+      return base.map(a => (a.id === id ? fn(a) : a)).slice(-80)
+    })
+    const n = (await read($, agents)).filter(a => a.status === 'running').length
+    $.ui.status(n ? `◉ ${n} agent${n > 1 ? 's' : ''} working` : undefined)
+  } catch {
+    // display only: never fail the agent over it
+  }
+}
+
+async function setActivity($: EngineInterface, id: string, activity: Activity) {
+  const cur = (await read($, agents)).find(a => a.id === id)
+  if (cur && cur.activity !== activity) await patch($, id, a => ({ ...a, activity, activityAt: Date.now() }))
+}
+
+// Cost and context window come from the engine's own agent list; workflow agents are not on it.
+async function poll($: EngineInterface) {
+  const list = await read($, agents)
+  if (!list.some(a => a.status === 'running')) return
+  const info = new Map((await $.agent.list()).map(i => [i.id, i]))
+  await update($, agents, all =>
+    all.map(a => {
+      // Older engines list no cost or context window: keep what we had.
+      const i = info.get(a.id) as { cost?: { usd: number }; contextWindowSize?: number } | undefined
+      return i ? { ...a, usd: i.cost?.usd ?? a.usd, ctxMax: i.contextWindowSize ?? a.ctxMax } : a
+    }),
+  )
+  await update($, tick, t => t + 1)
+}
+
+// Workflow tool calls by id, so a run's agents can show the workflow's name.
+const pendingRuns = new Map<string, RunInfo>()
+let lastRun: RunInfo | undefined
+const metaField = (script: string, key: string) => script.match(new RegExp(`${key}\\s*:\\s*(['"\`])((?:(?!\\1).)*)\\1`))?.[2] ?? ''
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    await $.command.register({ name: 'agent-watch', description: 'Open the live subagent activity pane' })
+    void $.ui.open({ id: PANE, title: 'Agents' })
+    // Redraw once a second while anything runs, so timers tick between events.
+    $.clock.every(1000, () => void poll($).catch(() => {}))
+    return next(e)
+  })
+
+  on('command.run', { command: 'agent-watch' }, async $ => {
+    await $.ui.open({ id: PANE, title: 'Agents' })
+    return { text: 'Agents pane opened.' }
+  })
+
+  on('agent.spawn', async ($, e, next) => {
+    const r = await next(e)
+    if (!r.agentId) return r
+    const run = e.workflow?.runId
+    // A resumed run may carry no call id: fall back to the latest Workflow call.
+    const known = pendingRuns.get(e.tool_use_id) ?? lastRun
+    if (run && known) await update($, runs, all => (all[run] ? all : { ...all, [run]: known })).catch(() => {})
+    await patch($, r.agentId, a => ({
+      ...a,
+      parent: e.parentAgentId,
+      label: clip(e.name || e.description || firstLine(e.prompt), 90),
+      prompt: e.prompt.trim().slice(0, 3000),
+      type: e.workflow ? 'workflow' : e.fork ? 'fork' : e.subagentType,
+      model: r.model,
+      run,
+      runIdx: e.workflow?.agentIndex,
+      status: 'running',
+      activity: 'starting',
+      activityAt: Date.now(),
+      startedAt: Date.now(),
+    }))
+    return r
+  })
+
+  on('tool.call', async ($, e, next) => {
+    const id = e.agentId
+    if (!id) {
+      if (e.tool === 'Workflow') {
+        const script = e.script ?? ''
+        lastRun = {
+          name: e.title || e.name || metaField(script, 'name') || 'Workflow',
+          description: e.description || metaField(script, 'description'),
+        }
+        pendingRuns.set(e.tool_use_id, lastRun)
+      }
+      return next(e)
+    }
+    const step: Step = { id: e.tool_use_id, tool: e.tool, arg: argOf(e as unknown as Record<string, unknown>), status: 'run', at: Date.now() }
+    await patch($, id, a => ({ ...a, tools: a.tools + 1, activity: 'tool', activityAt: Date.now(), steps: [...a.steps, step].slice(-60) }))
+    const ran = await next(e)
+    const status: Step['status'] = ran.deny !== undefined ? 'deny' : ran.isError ? 'error' : 'ok'
+    const note = ran.deny ?? (ran.isError ? ran.text ?? '' : '')
+    await patch($, id, a => ({
+      ...a,
+      activity: 'waiting',
+      activityAt: Date.now(),
+      steps: a.steps.map(s => (s.id === step.id ? { ...s, status, ms: Date.now() - s.at, note: note ? clip(note, 240) : undefined } : s)),
+    }))
+    return ran
+  })
+
+  // Follow the stream: thinking, writing (with the live line), tokens and context.
+  on('turn.step', async function* ($, e, next) {
+    const id = e.agentId
+    if (!id) return yield* next(e)
+    void patch($, id, a => ({ ...a, model: e.model, turns: a.turns + 1, activity: 'waiting', activityAt: Date.now() }))
+    const it = next(e)
+    let buf = ''
+    let last = 0
+    for (;;) {
+      const r = await it.next()
+      if (r.done) {
+        const u = r.value.usage
+        const said = clip(lastLine(buf), 220)
+        await patch($, id, a => {
+          if (!u) return { ...a, said: said || a.said }
+          const ctx = u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens + u.output_tokens
+          return { ...a, said: said || a.said, outTokens: a.outTokens + u.output_tokens, ctx, ctxHistory: [...a.ctxHistory, ctx].slice(-24) }
+        })
+        return r.value
+      }
+      const c = r.value
+      if (c.kind === 'thinking') void setActivity($, id, 'thinking').catch(() => {})
+      if (c.kind === 'text') {
+        buf += c.text
+        if (Date.now() - last > 350) {
+          last = Date.now()
+          const said = clip(lastLine(buf), 220)
+          void patch($, id, a => ({ ...a, said, activity: 'writing', activityAt: a.activity === 'writing' ? a.activityAt : Date.now() }))
+        }
+      }
+      yield c
+    }
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    const ran = await next(e)
+    const id = e.agentId
+    if (id) {
+      await patch($, id, a => ({
+        ...a,
+        status: e.reason === 'answer' ? 'done' : 'error',
+        answer: e.answer.trim().slice(0, 6000) || (e.reason === 'answer' ? '' : `Stopped: ${e.reason}`),
+        ms: Date.now() - a.startedAt,
+        steps: a.steps.map(s => (s.status === 'run' ? { ...s, status: 'ok' } : s)),
+      }))
+    }
+    return ran
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text, Button, Markdown } = $.ui.resolve(e)
+    const frame = SPIN[(await read($, tick)) % SPIN.length]
+    const all = await read($, agents)
+    const runInfo = await read($, runs)
+    const expanded = new Set(await read($, open))
+    const view = await read($, filter)
+    const now = Date.now()
+    const isDesktop = e.surface === 'desktop'
+
+    const tone = { running: 'warning', done: 'success', error: 'error' } as const
+    const dot = { running: frame, done: '✓', error: '✗' } as const
+    const toggle = (id: string) => () => update($, open, ids => (ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id]))
+    const setView = (f: Filter) => () => update($, filter, () => f)
+    const clearDone = () => update($, agents, xs => xs.filter(a => a.status === 'running'))
+
+    const running = all.filter(a => a.status === 'running')
+    const failed = all.filter(a => a.status === 'error')
+    const done = all.filter(a => a.status === 'done')
+    const totalOut = all.reduce((s, a) => s + a.outTokens, 0)
+    const totalUsd = all.reduce((s, a) => s + (a.usd ?? 0), 0)
+    const shown = view === 'running' ? running : view === 'failed' ? failed : all
+
+    const activityText = (a: AgentRow) => {
+      const t = dur(now - a.activityAt)
+      const cur = [...a.steps].reverse().find(s => s.status === 'run')
+      switch (a.activity) {
+        case 'starting': return `Starting · ${t}`
+        case 'waiting': return `Waiting for model · ${t}`
+        case 'thinking': return `Thinking · ${t}`
+        case 'writing': return `Writing · ${t}`
+        case 'tool': return cur ? `Running ${toolName(cur.tool)} · ${t}` : `Running tools · ${t}`
+      }
+    }
+
+    const stepRow = (s: Step, isLive: boolean) => (
+      <Box flexDirection="column">
+        <Box flexDirection="row" gap={1}>
+          <Text color={s.status === 'run' ? 'warning' : s.status === 'ok' ? 'subtle' : 'error'}>
+            {s.status === 'run' ? '▸' : s.status === 'ok' ? '✓' : '✗'}
+          </Text>
+          <Text mono weight="semibold" color={toolTone(s.tool)}>{toolName(s.tool)}</Text>
+          <Box flexGrow={1} flexShrink={1}>
+            <Text mono dimColor={!isLive} wrap="truncate-end">{s.arg}</Text>
+          </Box>
+          <Text size="footnote" tabular color={s.status === 'run' ? 'warning' : 'inactive'}>
+            {s.status === 'run' ? dur(now - s.at) : s.ms !== undefined ? dur(s.ms) : ''}
+          </Text>
+        </Box>
+        {s.note && (
+          <Box paddingLeft={2}>
+            <Text size="footnote" color="error" wrap="truncate-end">{s.status === 'deny' ? 'denied: ' : ''}{s.note}</Text>
+          </Box>
+        )}
+      </Box>
+    )
+
+    const meta = (a: AgentRow) => {
+      const parts = [a.type, a.model?.replace(/^claude-/, '').replace(/\[.*\]$/, ''), `${a.turns} turn${a.turns === 1 ? '' : 's'}`, `${a.tools} tool${a.tools === 1 ? '' : 's'}`]
+      if (a.outTokens) parts.push(`${num(a.outTokens)} out`)
+      if (a.usd !== undefined) parts.push(usd(a.usd))
+      return parts.filter(Boolean).join('  ·  ')
+    }
+
+    const contextRow = (a: AgentRow) => {
+      if (!a.ctx) return null
+      const pct = a.ctxMax ? Math.round((a.ctx / a.ctxMax) * 100) : undefined
+      return (
+        <Box flexDirection="row" gap={1}>
+          <Text size="footnote" dimColor>context</Text>
+          <Text size="footnote" mono color={pct !== undefined && pct > 80 ? 'error' : 'claude'}>{spark(a.ctxHistory)}</Text>
+          <Text size="footnote" tabular dimColor>{num(a.ctx)}{pct !== undefined ? ` · ${pct}%` : ''}</Text>
+        </Box>
+      )
+    }
+
+    const card = (a: AgentRow, depth = 0): JSX.Element => {
+      const isOpen = expanded.has(a.id)
+      const isLive = a.status === 'running'
+      const elapsed = a.ms ?? now - a.startedAt
+      const steps = isOpen ? a.steps : isLive ? a.steps.slice(-5) : a.steps.filter(s => s.status !== 'ok').slice(-2)
+      const hidden = a.steps.length - steps.length
+      const kids = shown.filter(c => c.parent === a.id)
+      return (
+        <Box key={`c-${a.id}`} flexDirection="column" marginLeft={depth ? 2 : 0} borderStyle="round" borderColor={tone[a.status]} borderDimColor={!isLive} paddingX={2} paddingY={1} gap={1} hover={{ borderDimColor: false }}>
+          <Box flexDirection="column">
+          <Box flexDirection="row" justifyContent="space-between" gap={2}>
+            <Box flexShrink={1} flexDirection="row" gap={1}>
+              <Text color={tone[a.status]} weight="bold">{dot[a.status]}</Text>
+              {a.runIdx !== undefined && <Text tabular dimColor>#{a.runIdx}</Text>}
+              <Text size="heading" weight="semibold" wrap="truncate-end">{a.label}</Text>
+            </Box>
+            <Text tabular weight={isLive ? 'semibold' : 'regular'} color={isLive ? 'warning' : 'inactive'}>{dur(elapsed)}</Text>
+          </Box>
+          {isLive && <Text color="warning">{activityText(a)}</Text>}
+          </Box>
+          <Box flexDirection="column">
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={2}>
+            <Box flexShrink={1}><Text size="footnote" dimColor wrap="truncate-end">{meta(a)}</Text></Box>
+            <Box flexDirection="row" gap={2}>
+              {!isLive && a.answer !== '' && (
+                <Button key={`cp-${a.id}`} plain dimColor label="Copy" onPress={press => void $.ui.copy({ text: a.answer, surface: press.surface })} />
+              )}
+              <Button key={`t-${a.id}`} plain dimColor label={isOpen ? 'Less' : 'More'} onPress={toggle(a.id)} />
+            </Box>
+          </Box>
+          {(isLive || isOpen) && contextRow(a)}
+          </Box>
+          {steps.length > 0 && (
+            <Box flexDirection="column" gap={1}>
+              {hidden > 0 && <Text size="footnote" dimColor>   {hidden} {isLive || isOpen ? 'earlier' : 'more'} step{hidden === 1 ? '' : 's'}</Text>}
+              {steps.map((s, i) => stepRow(s, isLive && i === steps.length - 1))}
+            </Box>
+          )}
+          {isLive && a.said !== '' && (
+            <Box><Text italic color="claude" wrap="wrap">“{a.said}”</Text></Box>
+          )}
+          {!isLive && a.answer !== '' && !isOpen && (
+            <Box><Text dimColor wrap="wrap">{clip(plain(a.answer), 240)}</Text></Box>
+          )}
+          {isOpen && a.prompt !== '' && (
+            <Box flexDirection="column" gap={1}>
+              <Text size="caption" weight="semibold" dimColor>TASK</Text>
+              <Text dimColor wrap="wrap">{a.prompt}</Text>
+            </Box>
+          )}
+          {isOpen && a.answer !== '' && (
+            <Box flexDirection="column" gap={1}>
+              <Text size="caption" weight="semibold" dimColor>RESULT</Text>
+              {isDesktop ? <Markdown text={a.answer} /> : <Text wrap="wrap">{a.answer}</Text>}
+            </Box>
+          )}
+          {kids.length > 0 && (
+            <Box flexDirection="column" gap={2}>{kids.map(k => card(k, depth + 1))}</Box>
+          )}
+        </Box>
+      )
+    }
+
+    const order = (xs: AgentRow[]) =>
+      [...xs].sort((p, q) => Number(q.status === 'running') - Number(p.status === 'running') || (p.runIdx ?? 0) - (q.runIdx ?? 0) || q.startedAt - p.startedAt)
+
+    // Workflow agents grouped by run, newest run first; top-level subagents after.
+    const top = shown.filter(a => !a.parent || !shown.some(p => p.id === a.parent))
+    const byRun = new Map<string, AgentRow[]>()
+    for (const a of top) if (a.run) byRun.set(a.run, [...(byRun.get(a.run) ?? []), a])
+    const solo = top.filter(a => !a.run)
+
+    const runGroup = ([run, members]: [string, AgentRow[]]) => {
+      const info = runInfo[run]
+      const fin = members.filter(m => m.status !== 'running').length
+      const bad = members.filter(m => m.status === 'error').length
+      const isDone = fin === members.length
+      const t0 = Math.min(...members.map(m => m.startedAt))
+      const t1 = isDone ? Math.max(...members.map(m => m.startedAt + (m.ms ?? 0))) : now
+      const name = info?.name ?? 'Workflow'
+      return (
+        <Box key={`r-${run}`} flexDirection="column" gap={1}>
+          <Box flexDirection="column">
+            <Box flexDirection="row" justifyContent="space-between" gap={1}>
+              <Box flexShrink={1} flexDirection="row" gap={1}>
+                <Text color={isDone ? (bad ? 'error' : 'success') : 'claude'} weight="bold">{isDone ? (bad ? '✗' : '✓') : '◆'}</Text>
+                <Text weight="bold" wrap="truncate-end">{name}</Text>
+              </Box>
+              <Text size="caption" tabular dimColor>{fin}/{members.length} · {dur(t1 - t0)}</Text>
+            </Box>
+            {info?.description ? <Text size="caption" dimColor wrap="truncate-end">{info.description}</Text> : <Text size="caption" mono dimColor>{run}</Text>}
+          </Box>
+          <Box flexDirection="row" gap={1}>
+            {[...members].sort((p, q) => (p.runIdx ?? 0) - (q.runIdx ?? 0)).map(m => (
+              <Box key={`s-${m.id}`} flexGrow={1} flexShrink={1} width={0} backgroundColor={m.status === 'running' ? 'promptBorder' : tone[m.status]}>
+                <Text size="caption"> </Text>
+              </Box>
+            ))}
+          </Box>
+          <Box flexDirection="column" gap={2}>{order(members).map(m => card(m))}</Box>
+        </Box>
+      )
+    }
+
+    const chip = (f: Filter, label: string) => (
+      <Button key={`f-${f}`} variant={view === f ? 'primary' : 'secondary'} label={label} onPress={setView(f)} />
+    )
+
+    return (
+      <Box flexDirection="column" gap={2}>
+        {all.length > 0 && (
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={2}>
+            <Box flexDirection="row" gap={1} flexShrink={1}>
+              <Text color={running.length ? 'warning' : failed.length ? 'error' : 'success'} weight="bold">
+                {running.length ? frame : failed.length ? '✗' : '✓'}
+              </Text>
+              <Text weight="semibold" wrap="truncate-end">
+                {running.length
+                  ? `${running.length} agent${running.length === 1 ? '' : 's'} working`
+                  : failed.length ? `${failed.length} failed` : 'All agents done'}
+              </Text>
+            </Box>
+            <Text size="caption" tabular dimColor>
+              {[totalOut ? `${num(totalOut)} tokens out` : '', totalUsd ? usd(totalUsd) : ''].filter(Boolean).join('  ·  ')}
+            </Text>
+          </Box>
+        )}
+        {all.length > 0 && (
+          <Box flexDirection="row" gap={1} flexWrap="wrap" alignItems="center">
+            {chip('all', `All ${all.length}`)}
+            {chip('running', `Working ${running.length}`)}
+            {chip('failed', `Failed ${failed.length}`)}
+            <Box flexGrow={1} />
+            {done.length + failed.length > 0 && <Button key="clear" plain dimColor label="Clear finished" onPress={clearDone} />}
+          </Box>
+        )}
+        {all.length === 0 && (
+          <Box flexDirection="column" borderStyle="round" borderDimColor paddingX={2} paddingY={1} alignItems="center">
+            <Text color="claude" weight="bold">◇</Text>
+            <Text weight="semibold">No agents yet</Text>
+            <Text size="caption" dimColor>Subagents and workflow agents show up here live:</Text>
+            <Text size="caption" dimColor>every tool call, what they're writing, tokens and results.</Text>
+          </Box>
+        )}
+        {all.length > 0 && shown.length === 0 && <Text dimColor>Nothing {view === 'running' ? 'working' : 'failed'} right now.</Text>}
+        {[...byRun.entries()].reverse().map(runGroup)}
+        {solo.length > 0 && byRun.size > 0 && <Text weight="bold">Subagents</Text>}
+        <Box flexDirection="column" gap={2}>{order(solo).map(a => card(a))}</Box>
+      </Box>
+    )
+  })
+}

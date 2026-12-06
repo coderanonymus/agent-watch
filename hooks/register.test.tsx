@@ -1,0 +1,73 @@
+import { expect, test } from 'claude-code/testing'
+
+declare const console: { log: (s: string) => void }
+
+const PANE = {
+  plugin: 'agent-watch',
+  component: 'Pane',
+  requestId: 'agent-watch',
+  props: {
+    title: 'Agents',
+    isFocused: false,
+    bodyColumns: 60,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 60 },
+    view: {},
+  },
+} as const
+
+const spawnBase = { provider: { plugin: 'engine', tier: 'core' }, parentModel: 'm', background: true, fork: false } as const
+const usage = { model: 'claude-haiku-5-5', input_tokens: 1200, output_tokens: 340, cache_read_input_tokens: 9000, cache_creation_input_tokens: 800 }
+
+test('the pane follows subagents and a workflow run', async ($, on) => {
+  let next = 0
+  const ids = ['a1', 'w1', 'w2', 'w3']
+  on('agent.spawn', () => ({ model: 'claude-haiku-5-5', agentId: ids[next++] }))
+  on('agent.list', () => ({ value: [] }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.copy', () => ({ value: { isCopied: true } }))
+  on('tool.call', (_, e) => ((e as { command?: string }).command === 'false' ? { isError: true, result: null, text: 'exit code 1: no such file' } : { result: {} }))
+  on('turn.step', async function* (_, e) {
+    yield { kind: 'text', index: 0, text: 'Checking the auth handler for the token refresh.\n', ref: 0 }
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage }
+  })
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+
+  // A plain subagent with a few steps, still running.
+  await $.agent.spawn({ ...spawnBase, tool_use_id: 't1', prompt: 'find the bug', description: 'Hunt auth bug', subagentType: 'Explore' })
+  for await (const _ of $.turn.step({ turnId: 'x', index: 0, model: 'claude-haiku-5-5', messageCount: 1, agentId: 'a1' })) void _
+  await $.tool.call({ tool: 'Read', file_path: '/home/user/app/src/auth/refresh.ts', agentId: 'a1' })
+  await $.tool.call({ tool: 'Bash', command: 'grep -rn login src', agentId: 'a1' })
+  // A main-loop call is not an agent's and stays out of the pane.
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+
+  // A workflow run: one done, one failed step, one still going.
+  await $.tool.call({ tool: 'Workflow', script: "export const meta = { name: 'review-changes', description: 'Review the diff' }" })
+  const wf = (i: number, d: string) => $.agent.spawn({ ...spawnBase, tool_use_id: 'wf-call', prompt: d, description: d, subagentType: 'general-purpose', workflow: { runId: 'wf_abc123', agentIndex: i } })
+  await wf(1, 'review:bugs')
+  await wf(2, 'review:perf')
+  await wf(3, 'verify:auth.ts')
+  await $.tool.call({ tool: 'Read', file_path: '/home/user/app/auth.ts', agentId: 'w1' })
+  await $.turn.complete({ answer: 'Found **2** real bugs in auth.ts.', durationMs: 9000, isAborted: false, turnId: 't', agentId: 'w1', reason: 'answer' })
+  await $.tool.call({ tool: 'Bash', command: 'false', agentId: 'w2' })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // Print the drawn tree for the HTML preview.
+  console.log('TREE::' + JSON.stringify(await ui.drawn()))
+
+  expect((await ui.find({ type: 'Text', text: /^Hunt auth bug$/ }))?.text).toBe('Hunt auth bug')
+  expect((await ui.find({ type: 'Text', text: /grep -rn login/ }))?.text).toBe('grep -rn login src')
+  expect(await ui.find({ type: 'Text', text: /^review-changes$/ })).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /exit code 1/ }))?.text).toContain('no such file')
+  expect(await ui.find({ type: 'Text', text: /^ls$/ })).toBeUndefined()
+
+  // The terminal draws the same tree.
+  const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await term.find({ type: 'Text', text: /^Hunt auth bug$/ }))?.text).toBe('Hunt auth bug')
+  await term.unmount()
+
+  // Filters narrow the list.
+  await ui.press({ key: 'f-failed' })
+  expect(await ui.find({ type: 'Text', text: /^Hunt auth bug$/ })).toBeUndefined()
+  await ui.unmount()
+})

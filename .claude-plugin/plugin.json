@@ -1,0 +1,8 @@
+{
+  "name": "agent-watch",
+  "version": "0.1.0",
+  "description": "Live pane of what each subagent and workflow agent is doing",
+  "author": { "name": "coderanonymus" },
+  "license": "MIT",
+  "types": "./types/index.d.ts"
+}

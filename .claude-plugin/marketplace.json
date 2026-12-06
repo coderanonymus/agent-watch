@@ -1,0 +1,5 @@
+{
+  "name": "agent-watch",
+  "owner": { "name": "coderanonymus" },
+  "plugins": [{ "name": "agent-watch", "source": "./", "description": "Live pane of what each subagent and workflow agent is doing" }]
+}

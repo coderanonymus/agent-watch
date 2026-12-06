@@ -1,0 +1,54 @@
+export type Step = {
+  id: string
+  tool: string
+  arg: string
+  status: 'run' | 'ok' | 'deny' | 'error'
+  at: number
+  ms?: number
+  note?: string
+}
+
+// What the agent is doing right now.
+export type Activity = 'starting' | 'waiting' | 'thinking' | 'writing' | 'tool'
+
+export type AgentRow = {
+  id: string
+  parent?: string
+  label: string
+  prompt: string
+  type: string
+  model?: string
+  run?: string
+  runIdx?: number
+  status: 'running' | 'done' | 'error'
+  activity: Activity
+  activityAt: number
+  turns: number
+  tools: number
+  steps: Step[]
+  said: string
+  answer: string
+  outTokens: number
+  ctx: number
+  ctxHistory: number[]
+  ctxMax?: number
+  usd?: number
+  startedAt: number
+  ms?: number
+}
+
+export type RunInfo = { name: string; description: string }
+
+export type Filter = 'all' | 'running' | 'failed'
+
+declare module 'claude-code' {
+  interface PluginState {
+    'agent-watch': {
+      agents: Shaped<AgentRow[]>
+      runs: Shaped<Record<string, RunInfo>>
+      open: Shaped<string[]>
+      filter: Shaped<Filter>
+      tick: Shaped<number>
+    }
+  }
+}
