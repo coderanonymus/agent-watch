@@ -49,7 +49,7 @@ test('the pane follows subagents and a workflow run', async ($, on) => {
   await $.tool.call({ tool: 'Read', file_path: '/home/user/app/src/auth/session.ts', offset: 121, limit: 120, agentId: 'a1' })
   await $.tool.call({ tool: 'Bash', command: 'D=/tmp/claude-1000/bundled-skills/2.1.330/af1d44dd0ebf088b2a141ef7db15281c/plugin-authoring/types; grep -n Pane $D/claude-code.d.ts | head', description: 'Find the Pane props in the API types', agentId: 'a1' })
   await $.tool.call({ tool: 'Edit', file_path: '/home/user/app/src/auth/refresh.ts', old_string: 'if (expired) return', new_string: 'if (expired) return refresh()', agentId: 'a1' })
-  // A main-loop call is not an agent's and stays out of the pane.
+  // A main-loop call belongs to the main card, not to an agent.
   await $.tool.call({ tool: 'Bash', command: 'ls' })
 
   // A workflow run: one done, one failed step, one still going.
@@ -71,6 +71,8 @@ test('the pane follows subagents and a workflow run', async ($, on) => {
   expect(await ui.find({ type: 'Text', text: /^review-changes$/ })).toBeDefined()
   expect((await ui.find({ type: 'Text', text: /exit code 1/ }))?.text).toContain('no such file')
   expect(await ui.find({ type: 'Text', text: /^ls$/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /^Main session$/ }))?.text).toBe('Main session')
+  expect((await ui.find({ type: 'Button', text: /^All 4$/ }))).toBeDefined()
   expect((await ui.find({ type: 'Text', text: /session\.ts/ }))?.text).toBe('…/auth/session.ts')
   expect((await ui.find({ type: 'Text', text: /^×2$/ }))?.text).toBe('×2')
   expect((await ui.find({ type: 'Text', text: /Pane props/ }))?.text).toBe('Find the Pane props in the API types')
@@ -127,5 +129,54 @@ test('Stop ends a running agent: its task is stopped and its next calls are refu
   expect(await ui.find({ type: 'Button', text: /Stop/ })).toBeUndefined()
   expect((await ui.find({ type: 'Text', text: /^■$/ }))?.text).toBe('■')
   expect(toasts).toEqual(['■ Long job finished (1 stopped)'])
+  await ui.unmount()
+})
+
+test('main card, cost estimate, compact rows and history', async ($, on) => {
+  const stored: Record<string, unknown> = {}
+  on('agent.spawn', () => ({ model: 'claude-opus-5-5', agentId: 'c1' }))
+  on('agent.list', () => ({ value: [] }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('store.set', (_, e) => {
+    const { key, value } = e as { key: string; value: unknown }
+    stored[key] = value
+    return { value: undefined }
+  })
+  on('tool.call', () => ({ result: {}, text: 'ok' }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: { ...usage, model: 'claude-opus-5-5' } }
+  })
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+
+  // The main loop's turn shows on its own card while it runs.
+  await $.turn.start({ text: 'run the tests', turnId: 'm1' })
+  await $.tool.call({ tool: 'Bash', command: 'npm test' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /^Main session$/ }))?.text).toBe('Main session')
+  expect((await ui.find({ type: 'Text', text: /^npm test$/ }))?.text).toBe('npm test')
+  await $.turn.complete({ answer: 'done', durationMs: 5, isAborted: false, turnId: 'm1', reason: 'answer' })
+  expect((await ui.find({ type: 'Text', text: /^Idle$/ }))?.text).toBe('Idle')
+
+  // A workflow-style agent with no engine cost gets an estimate from its tokens:
+  // 1200 in x $4 + 340 out x $20 + 9000 cache read x $0.20 + 800 cache write x $5, per million = $0.0174.
+  await $.agent.spawn({ ...spawnBase, tool_use_id: 't5', prompt: 'p', description: 'Estimate me', subagentType: 'general-purpose' })
+  for await (const _ of $.turn.step({ turnId: 'c', index: 0, model: 'claude-opus-5-5', messageCount: 1, agentId: 'c1' })) void _
+  expect((await ui.find({ type: 'Text', text: /Estimate me/ }))).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /~\$0\.02/ }))?.text).toContain('~$0.02')
+
+  // Compact mode: one row per agent, opened by its ▸.
+  await ui.press({ key: 'compact' })
+  expect(await ui.find({ type: 'Button', text: /Stop/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /^Estimate me$/ }))?.text).toBe('Estimate me')
+  expect(stored.compact).toBe(true)
+
+  // A finished agent is kept in the store, and shows under History once cleared from the list.
+  await $.turn.complete({ answer: 'all good', durationMs: 9, isAborted: false, turnId: 'c', agentId: 'c1', reason: 'answer' })
+  expect(Array.isArray(stored['history-1']) && (stored['history-1'] as { id: string }[]).some(h => h.id === 'c1')).toBe(true)
+  await ui.press({ key: 'clear' })
+  await ui.press({ key: 'history' })
+  expect((await ui.find({ type: 'Text', text: /^Estimate me$/ }))?.text).toBe('Estimate me')
   await ui.unmount()
 })

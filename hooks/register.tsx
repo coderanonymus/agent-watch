@@ -5,10 +5,12 @@ import type { AgentRow, Filter, RunInfo, Step } from '../types'
 
 const PANE = 'agent-watch'
 // Bump a shape tag when its fields change: it declines what an earlier version stored.
-const agents = atom({ plugin: 'agent-watch', key: 'agents' } as const, [], { shape: 'agents-6' })
+const agents = atom({ plugin: 'agent-watch', key: 'agents' } as const, [], { shape: 'agents-7' })
 const runs = atom({ plugin: 'agent-watch', key: 'runs' } as const, {}, { shape: 'runs-1' })
 const open = atom({ plugin: 'agent-watch', key: 'open' } as const, [], { shape: 'open-1' })
 const filter = atom({ plugin: 'agent-watch', key: 'filter' } as const, 'all', { shape: 'filter-1' })
+const history = atom({ plugin: 'agent-watch', key: 'history' } as const, [], { shape: 'history-1' })
+const compact = atom({ plugin: 'agent-watch', key: 'compact' } as const, false, { shape: 'compact-1' })
 const tick = atom({ plugin: 'agent-watch', key: 'tick' } as const, 0, { shape: 'tick-1' })
 
 // ---------- formatting ----------
@@ -24,7 +26,8 @@ const dur = (ms: number) => {
   return `${Math.floor(s / 3600)}h ${String(Math.floor(s / 60) % 60).padStart(2, '0')}m`
 }
 const num = (n: number) => (n < 1000 ? String(n) : n < 1e6 ? `${(n / 1000).toFixed(n < 1e4 ? 1 : 0)}k` : `${(n / 1e6).toFixed(1)}M`)
-const usd = (n: number) => (n < 0.01 ? '<$0.01' : `$${n.toFixed(2)}`)
+// Every cost here is an estimate, so it reads as one: ~$0.42, or <$0.01.
+const usd = (n: number) => (n < 0.01 ? '<$0.01' : `~$${n.toFixed(2)}`)
 const BARS = '▁▂▃▄▅▆▇█'
 const spark = (xs: number[]) => {
   const max = Math.max(...xs, 1)
@@ -128,20 +131,52 @@ const toolTone = (t: string) =>
   : t.startsWith('mcp__') ? 'merged'
   : 'permission'
 
+// ---------- cost estimate ----------
+
+// List prices in $ per million tokens: input, output, cache read, 5-minute cache write (1.25x input).
+// shortcut: prices as of 2026-11; 1-hour cache writes (2x input), fast mode, Haiku 5.5 prompts over 100K
+// and partner clouds cost more or differently. Update the table when prices change.
+const PRICES: [RegExp, number, number, number, number][] = [
+  [/^(fable|mythos)-5-2/, 8, 40, 0.2, 10],
+  [/^(fable|mythos)-5-1/, 10, 50, 0.25, 12.5],
+  [/^(fable|mythos)-5\b/, 10, 50, 1, 12.5],
+  [/^opus-5-5/, 4, 20, 0.2, 5],
+  [/^opus-(5|4-[678])\b/, 5, 25, 0.5, 6.25],
+  [/^sonnet-5-5/, 2, 10, 0.1, 2.5],
+  [/^sonnet-5\b/, 2, 10, 0.2, 2.5],
+  [/^sonnet-4-6/, 3, 15, 0.3, 3.75],
+  [/^haiku-5-5/, 0.1, 0.5, 0.01, 0.125],
+  [/^haiku-4-5/, 1, 5, 0.1, 1.25],
+]
+type Usage = { input_tokens: number; output_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number }
+const priceOf = (model: string) => {
+  const m = model.replace(/^claude-/, '').replace(/\[.*\]$/, '').replace(/-\d{8}$/, '')
+  return PRICES.find(([re]) => re.test(m))
+}
+const costOf = (model: string, u: Usage) => {
+  const p = priceOf(model)
+  return p && (u.input_tokens * p[1] + u.output_tokens * p[2] + u.cache_read_input_tokens * p[3] + u.cache_creation_input_tokens * p[4]) / 1e6
+}
+
 // ---------- state writes ----------
 
+// The main conversation's own card.
+const MAIN = 'main'
+
 const blank = (id: string): AgentRow => ({
-  id, label: id.slice(0, 12), prompt: '', type: 'agent', status: 'running', activity: 'starting', activityAt: Date.now(),
-  turns: 0, tools: 0, steps: [], said: '', thought: '', answer: '', outTokens: 0, ctx: 0, ctxHistory: [], startedAt: Date.now(),
+  id, label: id === MAIN ? 'Main session' : id.slice(0, 12), prompt: '', type: id === MAIN ? 'main' : 'agent', status: id === MAIN ? 'done' : 'running', activity: 'starting', activityAt: Date.now(),
+  turns: 0, tools: 0, steps: [], said: '', thought: '', answer: '', outTokens: 0, inTok: 0, cacheRead: 0, cacheWrite: 0, ctx: 0, ctxHistory: [], startedAt: Date.now(),
 })
 
 async function patch($: EngineInterface, id: string, fn: (a: AgentRow) => AgentRow) {
   try {
     await update($, agents, list => {
       const base = list.some(a => a.id === id) ? list : [...list, blank(id)]
-      return base.map(a => (a.id === id ? fn(a) : a)).slice(-80)
+      const next = base.map(a => (a.id === id ? fn(a) : a))
+      // Keep the newest 80, and the main card wherever it sits.
+      return next.length > 80 ? next.filter((a, i) => a.id === MAIN || i >= next.length - 80) : next
     })
-    const n = (await read($, agents)).filter(a => a.status === 'running').length
+    const n = (await read($, agents)).filter(a => a.status === 'running' && a.id !== MAIN).length
     $.ui.status(n ? `◉ ${n} agent${n > 1 ? 's' : ''} working` : undefined)
   } catch {
     // display only: never fail the agent over it
@@ -170,7 +205,15 @@ const STOPPED = 'Stopped from the agent-watch pane.'
 // Agents started since nothing was running, for the toast when they have all ended.
 const batch = new Set<string>()
 
+// The main loop's running turn, which Stop on the main card cancels.
+let mainTurn: string | undefined
+
 async function stopAgent($: EngineInterface, id: string) {
+  if (id === MAIN) {
+    await patch($, id, a => ({ ...a, stopReq: true }))
+    if (mainTurn) await $.turn.abort({ turnId: mainTurn }).catch(() => undefined)
+    return
+  }
   stopping.add(id)
   await patch($, id, a => ({ ...a, stopReq: true }))
   // A background agent is a task the engine can kill at once, its running tool included.
@@ -179,11 +222,31 @@ async function stopAgent($: EngineInterface, id: string) {
 }
 
 // A toast when an agent fails, and one when the last of a batch ends: the pane may be closed.
+// A finished agent joins the history kept across sessions (the newest 50, slimmed down).
+const HISTORY_KEY = 'history-1'
+const isRow = (x: unknown): x is AgentRow =>
+  typeof x === 'object' && x !== null && typeof (x as AgentRow).id === 'string' && typeof (x as AgentRow).label === 'string' && Array.isArray((x as AgentRow).steps)
+
+async function remember($: EngineInterface, a: AgentRow) {
+  const slim: AgentRow = {
+    ...a,
+    prompt: a.prompt.slice(0, 600),
+    answer: a.answer.slice(0, 2000),
+    ctxHistory: [],
+    steps: a.steps.slice(-20).map(s => ({ ...s, detail: undefined, outText: undefined })),
+  }
+  const list = [...(await read($, history)).filter(h => h.id !== a.id), slim].slice(-50)
+  await update($, history, () => list)
+  await $.store.set(HISTORY_KEY, list)
+}
+
 async function announce($: EngineInterface, id: string) {
+  if (id === MAIN) return
   const list = await read($, agents)
   const me = list.find(a => a.id === id)
+  if (me && me.status !== 'running') await remember($, me).catch(() => {})
   if (me?.status === 'error') void $.ui.toast(`✗ ${me.label} failed`)
-  if (list.some(a => a.status === 'running') || batch.size === 0) return
+  if (list.some(a => a.status === 'running' && a.id !== MAIN) || batch.size === 0) return
   const ended = list.filter(a => batch.has(a.id))
   batch.clear()
   const bad = ended.filter(a => a.status === 'error').length
@@ -202,6 +265,10 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'agent-watch', description: 'Open the live subagent activity pane' })
     void $.ui.open({ id: PANE, title: 'Agents' })
+    const saved = await $.store.get(HISTORY_KEY).catch(() => undefined)
+    if (Array.isArray(saved)) await update($, history, () => saved.filter(isRow).slice(-50))
+    const dense = await $.store.get('compact').catch(() => undefined)
+    if (typeof dense === 'boolean') await update($, compact, () => dense)
     // Redraw once a second while anything runs, so timers tick between events.
     $.clock.every(1000, () => void poll($).catch(() => {}))
     return next(e)
@@ -210,6 +277,15 @@ export const register: Register = on => {
   on('command.run', { command: 'agent-watch' }, async $ => {
     await $.ui.open({ id: PANE, title: 'Agents' })
     return { text: 'Agents pane opened.' }
+  })
+
+  // The main loop's turns drive the main card.
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      mainTurn = e.turnId
+      await patch($, MAIN, a => ({ ...a, status: 'running', stopReq: false, activity: 'starting', activityAt: Date.now(), startedAt: Date.now(), ms: undefined }))
+    }
+    return next(e)
   })
 
   on('agent.spawn', async ($, e, next) => {
@@ -238,8 +314,8 @@ export const register: Register = on => {
   })
 
   on('tool.call', async ($, e, next) => {
-    const id = e.agentId
-    if (!id) {
+    const id = e.agentId ?? MAIN
+    if (id === MAIN) {
       if (e.tool === 'Workflow') {
         const script = e.script ?? ''
         lastRun = {
@@ -248,7 +324,6 @@ export const register: Register = on => {
         }
         pendingRuns.set(e.tool_use_id, lastRun)
       }
-      return next(e)
     }
     if (stopping.has(id)) return { deny: STOPPED }
     const input = e as unknown as Record<string, unknown>
@@ -269,8 +344,7 @@ export const register: Register = on => {
 
   // Follow the stream: thinking, writing (with the live line), tokens and context.
   on('turn.step', async function* ($, e, next) {
-    const id = e.agentId
-    if (!id) return yield* next(e)
+    const id = e.agentId ?? MAIN
     if (stopping.has(id)) return { turnId: e.turnId, index: e.index, answer: STOPPED, toolUses: [], stopReason: 'end_turn' as const, usage: null }
     void patch($, id, a => ({ ...a, model: e.model, turns: a.turns + 1, activity: 'waiting', activityAt: Date.now() }))
     const it = next(e)
@@ -289,7 +363,19 @@ export const register: Register = on => {
         await patch($, id, a => {
           if (!u) return { ...a, said: said || a.said, steps: keepDetail([...a.steps, ...say]) }
           const ctx = u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens + u.output_tokens
-          return { ...a, said: said || a.said, steps: keepDetail([...a.steps, ...say]), outTokens: a.outTokens + u.output_tokens, ctx, ctxHistory: [...a.ctxHistory, ctx].slice(-24) }
+          const cost = costOf(u.model || e.model, u)
+          return {
+            ...a,
+            said: said || a.said,
+            steps: keepDetail([...a.steps, ...say]),
+            outTokens: a.outTokens + u.output_tokens,
+            inTok: a.inTok + u.input_tokens,
+            cacheRead: a.cacheRead + u.cache_read_input_tokens,
+            cacheWrite: a.cacheWrite + u.cache_creation_input_tokens,
+            estUsd: cost === undefined ? a.estUsd : (a.estUsd ?? 0) + cost,
+            ctx,
+            ctxHistory: [...a.ctxHistory, ctx].slice(-24),
+          }
         })
         return r.value
       }
@@ -316,8 +402,17 @@ export const register: Register = on => {
 
   on('turn.complete', async ($, e, next) => {
     const ran = await next(e)
-    const id = e.agentId
-    if (id) {
+    const id = e.agentId ?? MAIN
+    if (id === MAIN) {
+      // The main card goes idle; its answer is already in the chat.
+      await patch($, MAIN, a => ({
+        ...a,
+        status: e.reason === 'error' ? 'error' : 'done',
+        stopReq: false,
+        ms: Date.now() - a.startedAt,
+        steps: a.steps.map(s => (s.status === 'run' ? { ...s, status: 'ok' } : s)),
+      }))
+    } else {
       const wasStopped = stopping.delete(id)
       await patch($, id, a => ({
         ...a,
@@ -339,6 +434,8 @@ export const register: Register = on => {
     const runInfo = await read($, runs)
     const expanded = new Set(await read($, open))
     const view = await read($, filter)
+    const isCompact = await read($, compact)
+    const past = await read($, history)
     const now = Date.now()
     const isDesktop = e.surface === 'desktop'
 
@@ -346,14 +443,28 @@ export const register: Register = on => {
     const dot = { running: frame, done: '✓', error: '✗', stopped: '■' } as const
     const toggle = (id: string) => () => update($, open, ids => (ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id]))
     const setView = (f: Filter) => () => update($, filter, () => f)
-    const clearDone = () => update($, agents, xs => xs.filter(a => a.status === 'running'))
+    const clearDone = () => update($, agents, xs => xs.filter(a => a.status === 'running' || a.id === MAIN))
+    const setCompact = () => {
+      void $.store.set('compact', !isCompact).catch(() => {})
+      return update($, compact, () => !isCompact)
+    }
+    const clearHistory = async () => {
+      await $.store.set(HISTORY_KEY, [])
+      await update($, history, () => [])
+    }
 
-    const running = all.filter(a => a.status === 'running')
-    const failed = all.filter(a => a.status === 'error')
-    const done = all.filter(a => a.status === 'done')
-    const totalOut = all.reduce((s, a) => s + a.outTokens, 0)
-    const totalUsd = all.reduce((s, a) => s + (a.usd ?? 0), 0)
-    const shown = view === 'running' ? running : view === 'failed' ? failed : all
+    // The main card stands apart: it counts in none of the agent totals.
+    const main = all.find(a => a.id === MAIN)
+    const subs = all.filter(a => a.id !== MAIN)
+    const running = subs.filter(a => a.status === 'running')
+    const failed = subs.filter(a => a.status === 'error')
+    const done = subs.filter(a => a.status === 'done')
+    const totalOut = subs.reduce((s, a) => s + a.outTokens, 0)
+    // The engine's own figure where it has one, else ours; both are estimates.
+    const costOfRow = (a: AgentRow) => a.usd ?? a.estUsd
+    const totalUsd = subs.reduce((s, a) => s + (costOfRow(a) ?? 0), 0)
+    const shown = view === 'running' ? running : view === 'failed' ? failed : subs
+    const earlier = past.filter(h => !all.some(a => a.id === h.id)).reverse()
 
     // A model request with no reply for this long reads as stuck.
     const isSlow = (a: AgentRow) => a.activity === 'waiting' && now - a.activityAt > 90_000
@@ -420,7 +531,8 @@ export const register: Register = on => {
     const meta = (a: AgentRow) => {
       const parts = [a.type, a.model?.replace(/^claude-/, '').replace(/\[.*\]$/, ''), `${a.turns} turn${a.turns === 1 ? '' : 's'}`, `${a.tools} tool${a.tools === 1 ? '' : 's'}`]
       if (a.outTokens) parts.push(`${num(a.outTokens)} out`)
-      if (a.usd !== undefined) parts.push(usd(a.usd))
+      const cost = costOfRow(a)
+      if (cost !== undefined) parts.push(usd(cost))
       return parts.filter(Boolean).join('  ·  ')
     }
 
@@ -520,6 +632,40 @@ export const register: Register = on => {
       )
     }
 
+    // One line for an agent: what it is doing now, or how it ended.
+    const nowLine = (a: AgentRow) => {
+      if (a.status === 'running') {
+        const cur = [...a.steps].reverse().find(s => !s.kind && s.status === 'run')
+        return a.activity === 'tool' && cur ? `${toolName(cur.tool)}  ${cur.arg}` : activityText(a)
+      }
+      if (a.id === MAIN) return 'Idle'
+      const bad = [...a.steps].reverse().find(s => s.status === 'error' || s.status === 'deny')
+      return a.status === 'error' && bad?.note ? bad.note : clip(plain(a.answer), 200) || (a.status === 'stopped' ? 'Stopped' : '')
+    }
+    const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+    const when = (t: number) => {
+      const d = new Date(t)
+      return `${MON[d.getMonth()] ?? ''} ${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+    }
+    const compactRow = (a: AgentRow, right = dur(a.ms ?? now - a.startedAt)) => (
+      <Box key={`k-${a.id}`} flexDirection="row" gap={1} alignItems="center" hover={{ backgroundColor: 'promptBorder' }}>
+        <Button key={`o-${a.id}`} plain dimColor label="▸" onPress={toggle(a.id)} />
+        <Box flexGrow={2} flexShrink={1} width={0} flexDirection="row" gap={1}>
+          <Text color={tone[a.status]} weight="bold">{dot[a.status]}</Text>
+          {a.runIdx !== undefined && <Text tabular dimColor>#{a.runIdx}</Text>}
+          <Box flexShrink={1}><Text weight="semibold" wrap="truncate-end">{a.label}</Text></Box>
+        </Box>
+        <Box flexGrow={3} flexShrink={1} width={0}>
+          <Text size="footnote" color={a.status === 'running' ? 'warning' : a.status === 'error' ? 'error' : undefined} dimColor={a.status === 'done' || a.status === 'stopped'} wrap="truncate-end">{nowLine(a)}</Text>
+        </Box>
+        <Text size="footnote" tabular dimColor>{right}</Text>
+      </Box>
+    )
+    // In compact mode an agent is a row until opened; an idle main card is always a row.
+    const item = (a: AgentRow) =>
+      !expanded.has(a.id) && (isCompact || (a.id === MAIN && a.status !== 'running')) ? compactRow(a) : card(a)
+    const listGap = isCompact ? 1 : 2
+
     const order = (xs: AgentRow[]) =>
       [...xs].sort((p, q) => Number(q.status === 'running') - Number(p.status === 'running') || (p.runIdx ?? 0) - (q.runIdx ?? 0) || q.startedAt - p.startedAt)
 
@@ -560,7 +706,7 @@ export const register: Register = on => {
             ))}
           </Box>
           {/* A finished run folds to its header; Show opens it again. */}
-          {(!isDone || expanded.has(`run:${run}`)) && <Box flexDirection="column" gap={2}>{order(members).map(m => card(m))}</Box>}
+          {(!isDone || expanded.has(`run:${run}`)) && <Box flexDirection="column" gap={listGap}>{order(members).map(item)}</Box>}
         </Box>
       )
     }
@@ -571,7 +717,7 @@ export const register: Register = on => {
 
     return (
       <Box flexDirection="column" gap={2}>
-        {all.length > 0 && (
+        {subs.length > 0 && (
           <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={2}>
             <Box flexDirection="row" gap={1} flexShrink={1}>
               <Text color={running.length ? 'warning' : failed.length ? 'error' : 'success'} weight="bold">
@@ -584,20 +730,22 @@ export const register: Register = on => {
               </Text>
             </Box>
             <Text size="caption" tabular dimColor>
-              {[totalOut ? `${num(totalOut)} tokens out` : '', totalUsd ? usd(totalUsd) : ''].filter(Boolean).join('  ·  ')}
+              {[totalOut ? `${num(totalOut)} tokens out` : '', totalUsd ? `${usd(totalUsd)} est.` : ''].filter(Boolean).join('  ·  ')}
             </Text>
           </Box>
         )}
-        {all.length > 0 && (
+        {subs.length > 0 && (
           <Box flexDirection="row" gap={1} flexWrap="wrap" alignItems="center">
-            {chip('all', `All ${all.length}`, '1')}
+            {chip('all', `All ${subs.length}`, '1')}
             {chip('running', `Working ${running.length}`, '2')}
             {chip('failed', `Failed ${failed.length}`, '3')}
             <Box flexGrow={1} />
+            <Button key="compact" hotkey="c" plain dimColor label={isCompact ? 'Cards' : 'Compact'} onPress={setCompact} />
             {done.length + failed.length > 0 && <Button key="clear" plain dimColor label="Clear finished" onPress={clearDone} />}
           </Box>
         )}
-        {all.length === 0 && (
+        {main && view !== 'failed' && (view === 'all' || main.status === 'running') && item(main)}
+        {subs.length === 0 && (
           <Box flexDirection="column" borderStyle="round" borderDimColor paddingX={2} paddingY={1} alignItems="center">
             <Text color="claude" weight="bold">◇</Text>
             <Text weight="semibold">No agents yet</Text>
@@ -605,10 +753,21 @@ export const register: Register = on => {
             <Text size="caption" dimColor>every tool call, what they're writing, tokens and results.</Text>
           </Box>
         )}
-        {all.length > 0 && shown.length === 0 && <Text dimColor>Nothing {view === 'running' ? 'working' : 'failed'} right now.</Text>}
+        {subs.length > 0 && shown.length === 0 && <Text dimColor>Nothing {view === 'running' ? 'working' : 'failed'} right now.</Text>}
         {[...byRun.entries()].reverse().map(runGroup)}
         {solo.length > 0 && byRun.size > 0 && <Text weight="bold">Subagents</Text>}
-        <Box flexDirection="column" gap={2}>{order(solo).map(a => card(a))}</Box>
+        <Box flexDirection="column" gap={listGap}>{order(solo).map(item)}</Box>
+        {earlier.length > 0 && (
+          <Box flexDirection="column" gap={1}>
+            <Box flexDirection="row" justifyContent="space-between" alignItems="center">
+              <Button key="history" plain label={`${expanded.has('history') ? '▾' : '▸'} History · ${earlier.length} earlier agent${earlier.length === 1 ? '' : 's'}`} onPress={toggle('history')} />
+              {expanded.has('history') && <Button key="history-clear" plain dimColor label="Clear history" onPress={clearHistory} />}
+            </Box>
+            {expanded.has('history') && (
+              <Box flexDirection="column" gap={1}>{earlier.map(h => (expanded.has(h.id) ? card(h) : compactRow(h, when(h.startedAt))))}</Box>
+            )}
+          </Box>
+        )}
       </Box>
     )
   })

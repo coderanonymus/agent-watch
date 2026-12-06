@@ -43,6 +43,12 @@ export type AgentRow = {
   thought: string
   answer: string
   outTokens: number
+  // Input, cache-read and cache-write tokens, summed over the agent's model requests.
+  inTok: number
+  cacheRead: number
+  cacheWrite: number
+  // Cost estimated from those tokens at list prices, where the engine reports none.
+  estUsd?: number
   ctx: number
   ctxHistory: number[]
   ctxMax?: number
@@ -63,6 +69,9 @@ declare module 'claude-code' {
       open: Shaped<string[]>
       filter: Shaped<Filter>
       tick: Shaped<number>
+      // Finished agents kept across sessions (mirrors the plugin store).
+      history: Shaped<AgentRow[]>
+      compact: Shaped<boolean>
     }
   }
 }
