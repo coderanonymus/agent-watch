@@ -485,7 +485,7 @@ export const register: Register = on => {
       s.kind === 'say' ? (
         <Box flexDirection="row" gap={1}>
           <Text color="claude">“</Text>
-          <Box flexGrow={1} flexShrink={1} width={0}>
+          <Box flexGrow={1} flexShrink={1} width={0} minWidth={0} overflow="hidden">
             <Text italic color="claude" dimColor={!isLive} wrap={isOpen ? 'wrap' : 'truncate-end'}>{s.arg}</Text>
           </Box>
         </Box>
@@ -497,7 +497,7 @@ export const register: Register = on => {
           </Text>
           <Text mono weight="semibold" color={toolTone(s.tool)}>{toolName(s.tool)}</Text>
           {/* width 0 lets the argument shrink and truncate, keeping the time column in view */}
-          <Box flexGrow={1} flexShrink={1} width={0}>
+          <Box flexGrow={1} flexShrink={1} width={0} minWidth={0} overflow="hidden">
             <Text mono={!s.prose} dimColor={!isLive} wrap="truncate-end">{n > 1 ? s.arg.split('  :')[0] : s.arg}</Text>
           </Box>
           {n > 1 && <Text size="footnote" tabular color="claude">×{n}</Text>}
@@ -568,10 +568,10 @@ export const register: Register = on => {
       const hidden = a.steps.length - steps.reduce((t, r) => t + r.n, 0)
       const kids = shown.filter(c => c.parent === a.id)
       return (
-        <Box key={`c-${a.id}`} flexDirection="column" marginLeft={depth ? 2 : 0} borderStyle="round" borderColor={tone[a.status]} borderDimColor={!isLive} paddingX={2} paddingY={1} gap={1} hover={{ borderDimColor: false }}>
+        <Box key={`c-${a.id}`} flexDirection="column" marginLeft={depth ? 2 : 0} borderStyle="round" borderColor={tone[a.status]} borderDimColor={!isLive} overflow="hidden" paddingX={2} paddingY={1} gap={1} hover={{ borderDimColor: false }}>
           <Box flexDirection="column">
           <Box flexDirection="row" justifyContent="space-between" gap={2}>
-            <Box flexShrink={1} flexDirection="row" gap={1}>
+            <Box flexShrink={1} minWidth={0} overflow="hidden" flexDirection="row" gap={1}>
               <Text color={tone[a.status]} weight="bold">{dot[a.status]}</Text>
               {a.runIdx !== undefined && <Text tabular dimColor>#{a.runIdx}</Text>}
               <Text size="heading" weight="semibold" wrap="truncate-end">{a.label}</Text>
@@ -582,7 +582,7 @@ export const register: Register = on => {
           </Box>
           <Box flexDirection="column">
           <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={2}>
-            <Box flexShrink={1}><Text size="footnote" dimColor wrap="truncate-end">{meta(a)}</Text></Box>
+            <Box flexShrink={1} minWidth={0} overflow="hidden"><Text size="footnote" dimColor wrap="truncate-end">{meta(a)}</Text></Box>
             <Box flexDirection="row" gap={2}>
               {isLive && (
                 <Button key={`stop-${a.id}`} plain dimColor={a.stopReq} label={a.stopReq ? 'Stopping…' : '■ Stop'} onPress={() => (a.stopReq ? undefined : stopAgent($, a.id))} />
@@ -650,12 +650,12 @@ export const register: Register = on => {
     const compactRow = (a: AgentRow, right = dur(a.ms ?? now - a.startedAt)) => (
       <Box key={`k-${a.id}`} flexDirection="row" gap={1} alignItems="center" hover={{ backgroundColor: 'promptBorder' }}>
         <Button key={`o-${a.id}`} plain dimColor label="▸" onPress={toggle(a.id)} />
-        <Box flexGrow={2} flexShrink={1} width={0} flexDirection="row" gap={1}>
+        <Box flexGrow={2} flexShrink={1} width={0} minWidth={0} overflow="hidden" flexDirection="row" gap={1}>
           <Text color={tone[a.status]} weight="bold">{dot[a.status]}</Text>
           {a.runIdx !== undefined && <Text tabular dimColor>#{a.runIdx}</Text>}
-          <Box flexShrink={1}><Text weight="semibold" wrap="truncate-end">{a.label}</Text></Box>
+          <Box flexShrink={1} minWidth={0} overflow="hidden"><Text weight="semibold" wrap="truncate-end">{a.label}</Text></Box>
         </Box>
-        <Box flexGrow={3} flexShrink={1} width={0}>
+        <Box flexGrow={3} flexShrink={1} width={0} minWidth={0} overflow="hidden">
           <Text size="footnote" color={a.status === 'running' ? 'warning' : a.status === 'error' ? 'error' : undefined} dimColor={a.status === 'done' || a.status === 'stopped'} wrap="truncate-end">{nowLine(a)}</Text>
         </Box>
         <Text size="footnote" tabular dimColor>{right}</Text>
@@ -687,7 +687,7 @@ export const register: Register = on => {
         <Box key={`r-${run}`} flexDirection="column" gap={1}>
           <Box flexDirection="column">
             <Box flexDirection="row" justifyContent="space-between" gap={1}>
-              <Box flexShrink={1} flexDirection="row" gap={1}>
+              <Box flexShrink={1} minWidth={0} overflow="hidden" flexDirection="row" gap={1}>
                 <Text color={isDone ? (bad ? 'error' : 'success') : 'claude'} weight="bold">{isDone ? (bad ? '✗' : '✓') : '◆'}</Text>
                 <Text weight="bold" wrap="truncate-end">{name}</Text>
               </Box>
